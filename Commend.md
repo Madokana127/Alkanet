@@ -1,6 +1,6 @@
 # Alkanet command reference (`aknt`)
 
-Use `aknt <command> [options]`. Run `aknt` to open the dashboard, `aknt help` to see the full command tree, or `aknt <command> --help` to see that command's options. Scripts that used positional arguments should switch to the named options below.
+Use `aknt <command> [options]`. Run `aknt` to see connected agents and their providers, `aknt help` to see the full command tree, or `aknt <command> --help` to see that command's options.
 
 ## Status and configuration
 
@@ -10,7 +10,7 @@ Use `aknt <command> [options]`. Run `aknt` to open the dashboard, `aknt help` to
 | `aknt status [--check] [--json]` | Show router and vault status; add environment checks and/or select JSON output |
 | `aknt use --provider <name> [--model <id>]` | Set all five global routes to one provider and model |
 | `aknt config` | Show the active routes and providers |
-| `aknt config path` | Print the configuration path, creating the default file if needed |
+| `aknt config path` | Print the configuration path, creating an initial file without providers or routes if needed |
 | `aknt config edit` | Open `config.toml` in `$EDITOR` and validate it after saving |
 | `aknt config reset --force` | Replace `config.toml` with the built-in configuration |
 
@@ -18,6 +18,8 @@ Use `aknt <command> [options]`. Run `aknt` to open the dashboard, `aknt help` to
 
 | Command | Description |
 |---|---|
+| `aknt setup` | Open the interactive setup wizard. Pick an agent name, link existing or new providers, and choose Finish setup when done |
+| `aknt agent <name>` | Open one agent's dashboard. Only the Claude Code dashboard shows tiers. If the name matches a subcommand, use `aknt agent -- <name>` |
 | `aknt agent list [--json]` | Show available clients, independent configurations, and recent activity |
 | `aknt agent use --agent <name> --provider <name> [--model <id>]` | Create or switch an agent's independent routes |
 | `aknt agent migrate --from <source> --to <target>` | Copy routes, the default tier, and effort to a new agent. Use `default` as the source for global routes |

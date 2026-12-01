@@ -18,7 +18,7 @@ func printHelp(cmd *cobra.Command, _ []string) {
 	if !cmd.HasParent() {
 		fmt.Fprintf(out, "Alkanet (aknt) %s - %s\n\n", Version, cmd.Short)
 		fmt.Fprintf(out, "Usage: %s [command] [options]\n", style.Blue(commandPath))
-		helpRow(out, 4, "aknt", "Open the dashboard", style.Blue)
+		helpRow(out, 4, "aknt", "Show connected agents and their providers", style.Blue)
 	} else {
 		description := cmd.Short
 		if cmd.Long != "" {
@@ -26,7 +26,9 @@ func printHelp(cmd *cobra.Command, _ []string) {
 		}
 		fmt.Fprintln(out, description)
 		fmt.Fprintf(out, "\nUsage: %s", style.Blue(commandPath))
-		if cmd.HasAvailableSubCommands() {
+		if _, args, ok := strings.Cut(cmd.Use, " "); ok {
+			fmt.Fprint(out, " "+args)
+		} else if cmd.HasAvailableSubCommands() {
 			fmt.Fprint(out, " [command]")
 		}
 		fmt.Fprintln(out, " [options]")

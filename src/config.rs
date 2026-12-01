@@ -305,18 +305,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_toml_parses() {
+    fn embedded_toml_has_no_preconfigured_routes() {
         let cfg: AppConfig = toml::from_str(DEFAULT_CONFIG_TOML).expect("config.toml");
         assert!(is_tier(&cfg.default));
-        for (tier, route) in &cfg.routes {
-            assert!(is_tier(tier), "未知档位 {tier}");
-            assert!(
-                cfg.providers.contains_key(&route.provider),
-                "{} 未定义",
-                route.provider
-            );
-            assert!(!route.model.is_empty());
-        }
+        assert!(cfg.providers.is_empty());
+        assert!(cfg.routes.is_empty());
+        assert!(cfg.agents.is_empty());
     }
 
     #[test]

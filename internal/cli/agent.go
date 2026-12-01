@@ -22,11 +22,16 @@ func cmdAgent() *cobra.Command {
 	var asJSON bool
 	var useName, provider, model, from, to, endpointName, onName, offName, runName string
 	root := &cobra.Command{
-		Use:   "agent",
-		Short: "Manage agent integrations and independent routes",
-		Args:  cobra.NoArgs,
+		Use:     "agent [<name> | command]",
+		Short:   "Show agent dashboards or manage agent integrations",
+		Long:    "Show the dashboard for an agent by name. Use -- before a name that matches a subcommand.",
+		Example: "aknt agent claude\naknt agent codex",
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withAgentConfig(func(p config.Paths, cfg config.AppConfig) error {
+				if len(args) == 1 {
+					return runAgentDashboard(cmd.OutOrStdout(), p, cfg, args[0])
+				}
 				return listAgents(p, cfg, false)
 			})
 		},

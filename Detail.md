@@ -2,7 +2,7 @@
 
 ## 1. 架构与分工
 
-Alkanet 1.1.0 采用 **Go CLI (`aknt`) + Rust 守护进程 (`alkanetd`)** 双二进制架构：
+Alkanet 1.1.67 采用 **Go CLI (`aknt`) + Rust 守护进程 (`alkanetd`)** 双二进制架构：
 
 - **`aknt`（Go + Cobra）**：负责命令行交互、看板与状态展示、TOML 配置管理（`config.toml`）、Claude `settings.json` 接管与恢复、守护进程启停控制与统计聚合展示。
 - **`alkanetd`（Rust + Tokio/Axum）**：负责高性能 HTTP 代理、SSE 流式 usage 解析、多 key 轮询与退避重试、`stats.json` 写入，以及 AES-256-GCM 加密密钥库与 `fs2` 跨进程事务锁（通过内部 `alkanetd vault ...` 命令供 `aknt` 调用）。
@@ -28,6 +28,8 @@ alkanetd run
 ## 2. 配置（`config.toml`）
 
 运行期配置默认位于 `$ALKANET_HOME/config.toml`（默认 `~/.config/alkanet/config.toml`；环境变量仍兼容 `CCMS_HOME`）。
+
+新建的配置只包含本地监听和重试参数。使用 `aknt setup` 或 `aknt config edit` 添加供应商和路由。
 
 - `listen`：默认 `127.0.0.1:8788`，仅允许回环地址。
 - `default` / `effort`：默认档位（`sonnet`）与 `CLAUDE_CODE_EFFORT_LEVEL`（`high`）。

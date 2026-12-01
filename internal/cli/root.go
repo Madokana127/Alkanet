@@ -25,7 +25,7 @@ import (
 	"github.com/Madokana127/alkanet/internal/term"
 )
 
-const Version = "1.1.0"
+const Version = "1.1.67"
 
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
@@ -40,7 +40,7 @@ func NewRootCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runDashboard(p)
+			return runDashboard(cmd.OutOrStdout(), p)
 		},
 	}
 
@@ -57,6 +57,7 @@ func NewRootCmd() *cobra.Command {
 		cmdStatus(),
 		cmdUse(),
 		cmdAgent(),
+		cmdSetup(),
 		cmdConfig(),
 		cmdKey(),
 		cmdRouter(),
@@ -236,7 +237,7 @@ func cmdConfig() *cobra.Command {
 			fmt.Printf("  config.toml  %s\n", p.Config)
 			fmt.Printf("  listen       %s\n", cfg.Listen)
 			fmt.Printf("  default      %s  effort=%s\n", cfg.Default, cfg.Effort)
-			printRoutes(cfg, s)
+			printRoutes(cmd.OutOrStdout(), cfg.Routes, s)
 			fmt.Println(s.Section("Providers"))
 			names := sortedProviderNames(cfg.Providers)
 			for _, name := range names {
@@ -789,55 +790,6 @@ func cmdCompletion(root *cobra.Command) *cobra.Command {
 	return cmd
 }
 
-func runDashboard(p config.Paths) error {
-	cfg, err := config.Load(p)
-	if err != nil {
-		return err
-	}
-	st, err := settings.Read(p.Settings)
-	if err != nil {
-		return err
-	}
-	s := term.Detect()
-	mode := "Claude"
-	bu := settings.BaseURL(st)
-	if bu == agentBase(cfg.Listen, "default") || bu == agentBase(cfg.Listen, "claude") {
-		if daemon.Alive(cfg.Listen) {
-			mode = "Router"
-		} else {
-			mode = "Router (stopped)"
-		}
-		if profile, exists := cfg.Agents["claude"]; exists && bu == agentBase(cfg.Listen, "claude") {
-			mode += " · claude"
-			cfg.Default, cfg.Effort, cfg.Routes = profile.Default, profile.Effort, profile.Routes
-		}
-	} else if bu != "" {
-		mode = "Claude (legacy direct)"
-	}
-
-	fmt.Printf("%s %s\n", s.Bold("Mode"), mode)
-	fmt.Printf("%s %s %s\n", s.Bold("Default"), s.Tier(config.TierLabel(cfg.Default)), cfg.Effort)
-	fmt.Println(s.Bold("Route List"))
-	printRoutes(cfg, s)
-
-	fmt.Println(s.Bold("API Key"))
-	counts, err := fetchKeyCounts(p)
-	if err != nil {
-		fmt.Printf("    %s Vault unavailable: %v\n", s.Yellow("!"), err)
-	} else {
-		for _, name := range sortedProviderNames(cfg.Providers) {
-			cnt := counts[name]
-			if cnt > 0 {
-				fmt.Printf("    %s %s (%d)\n", s.Green("✓"), name, cnt)
-			} else {
-				fmt.Printf("    %s %s\n", s.Red("✗"), name)
-			}
-		}
-	}
-	fmt.Println(s.Dim("For commands and options, run aknt help."))
-	return nil
-}
-
 func runStatus(p config.Paths, asJSON, check bool) error {
 	cfg, err := config.Load(p)
 	if err != nil {
@@ -1127,18 +1079,6 @@ func upstreamHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func fetchKeyCounts(p config.Paths) (map[string]int, error) {
-	out, err := daemon.VaultCall(p, "", "counts")
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]int
-	if err := json.Unmarshal(out, &m); err != nil {
-		return nil, err
-	}
-	return m, nil
-}
-
 func fetchProviderKeys(p config.Paths, name string) ([]string, error) {
 	out, err := daemon.VaultCall(p, "", "list", name)
 	if err != nil {
@@ -1151,14 +1091,14 @@ func fetchProviderKeys(p config.Paths, name string) ([]string, error) {
 	return keys, nil
 }
 
-func printRoutes(cfg config.AppConfig, s term.Style) {
+func printRoutes(out io.Writer, routes map[string]config.Route, s term.Style) {
 	for _, t := range config.Tiers {
-		r, ok := cfg.Routes[t]
+		r, ok := routes[t]
 		prov, mod := "-", "-"
 		if ok {
 			prov, mod = r.Provider, r.Model
 		}
-		fmt.Printf("    %s-> %s\n", s.Tier(fmt.Sprintf("%-8s", config.TierLabel(t))), s.Cyan(prov+"/"+mod))
+		fmt.Fprintf(out, "    %s -> %s\n", s.Tier(fmt.Sprintf("%-8s", config.TierLabel(t))), s.Cyan(prov+"/"+mod))
 	}
 }
 
