@@ -1,68 +1,73 @@
-# Alkanet 技术说明
+# Alkanet technical details
 
-## 1. 架构与分工
+English · [简体中文](Detail.zh-CN.md)
 
-Alkanet 1.1.67 采用 **Go CLI (`aknt`) + Rust 守护进程 (`alkanetd`)** 双二进制架构：
+## 1. Architecture
 
-- **`aknt`（Go + Cobra）**：负责命令行交互、看板与状态展示、TOML 配置管理（`config.toml`）、Claude `settings.json` 接管与恢复、守护进程启停控制与统计聚合展示。
-- **`alkanetd`（Rust + Tokio/Axum）**：负责高性能 HTTP 代理、SSE 流式 usage 解析、多 key 轮询与退避重试、`stats.json` 写入，以及 AES-256-GCM 加密密钥库与 `fs2` 跨进程事务锁（通过内部 `alkanetd vault ...` 命令供 `aknt` 调用）。
+Alkanet 1.1.325 ships two binaries: the **Go CLI (`aknt`)** and the **Rust daemon (`alkanetd`)**.
 
-```
-Claude Code / Codex / Gemini CLI / 其他 API 客户端
+- **`aknt` (Go + Cobra)**: Interactive setup, dashboards and status, TOML configuration, Claude Code settings backup and restoration, daemon management, and usage reports.
+- **`alkanetd` (Rust + Tokio/Axum)**: Asynchronous HTTP proxying, SSE usage parsing, key rotation and retry backoff, `stats.json`, and an AES-256-GCM vault with `fs2` cross-process transaction locking. The CLI calls the vault through the internal `alkanetd vault` interface.
+
+```text
+Claude Code / Codex / agy / Gemini CLI / other API clients
   │ http://127.0.0.1:8788[/agents/<id>]
   ▼
 alkanetd run
-  ├─ 校验本机 router token
-  ├─ resolve_tier(model)：精确哨兵 (alkanet-/ccms-) → 关键字 → 默认档位
-  ├─ 全局或 Agent 独立路由 → provider + model（mtime 热加载）
-  ├─ 解密 keys.enc，按 provider 游标取一把 key
-  ├─ 按路径识别客户端协议，按 provider.protocol 选择上游协议
-  ├─ 改写 JSON 或 Gemini 路径中的模型；替换鉴权；必要时转换协议
-  ├─ 上游转发（流式 / 非流式）
-  ├─ 响应头前失败 → 换 key / 退避重试
-  └─ 解析 usage → stats.json
+  ├─ Verify the local router token
+  ├─ Match a model alias, or a Claude Code tier keyword; otherwise use the default route
+  ├─ Select a provider and model from the live global or agent route table
+  ├─ Decrypt keys.enc and select a key from the provider's pool
+  ├─ Detect the client protocol by path and select the upstream protocol from provider.protocol
+  ├─ Rewrite the model and credentials, converting protocols when needed
+  ├─ Forward a streaming or non-streaming response
+  ├─ Rotate keys and retry eligible failures before sending response headers
+  └─ Record usage in stats.json
 ```
 
-守护进程提供 `/alkanet/health`（兼容 `/ccms/health`）、`/v1/models` 和 Gemini 的 `/v1beta/models`。命名 Agent 的模型列表只显示该 Agent 的路由。健康响应的 `agent_activity` 在当前守护进程内按已鉴权请求记录最后使用的协议和时间；全局入口无法区分共用该地址的客户端。
+The daemon serves `/alkanet/health` (with `/ccms/health` for compatibility), `/v1/models`, and Gemini's `/v1beta/models`. A named profile's model list contains only its own routes. The health response's `agent_activity` tracks the latest protocol and timestamp from authenticated requests within the current daemon process. The global endpoint cannot distinguish clients that share it.
 
-## 2. 配置（`config.toml`）
+## 2. Configuration (`config.toml`)
 
-运行期配置默认位于 `$ALKANET_HOME/config.toml`（默认 `~/.config/alkanet/config.toml`；环境变量仍兼容 `CCMS_HOME`）。
+Runtime configuration lives in `$ALKANET_HOME/config.toml`, which defaults to `~/.config/alkanet/config.toml`. The legacy `CCMS_HOME` variable is still supported.
 
-新建的配置只包含本地监听和重试参数。使用 `aknt setup` 或 `aknt config edit` 添加供应商和路由。
+A new configuration contains only the local listen and retry settings. Use `aknt setup` or `aknt config edit` to add providers and routes.
 
-- `listen`：默认 `127.0.0.1:8788`，仅允许回环地址。
-- `default` / `effort`：默认档位（`sonnet`）与 `CLAUDE_CODE_EFFORT_LEVEL`（`high`）。
-- `[retry]`：`attempts`、`backoff_ms`、`response_timeout_ms`、`connect_timeout_ms`、`retry_on`。
-- `[routes.<tier>]`：`fable / opus / sonnet / haiku / subagent` 五档绑定 `provider` 与 `model`。
-- `[agents.<id>]`：`default`、`effort`、`[agents.<id>.routes.<name>]`。独立档案不回退到全局路由；`default` 为保留的全局档案名。
-- `[providers.<name>]`：`label`、`base_url`（可包含路径前缀或 API 版本）、`key_env`、`default_model`、`models`、`auth`、`note`。`protocol` 缺省为 `anthropic`，兼容旧配置。`auth` 可选 `bearer`、`x-api-key`、`x-goog-api-key`、`api-key`、`none`；Gemini 缺省用 `x-goog-api-key`，其它协议缺省用 `bearer`。
-- `endpoint` 可覆盖生成请求的完整上游 URL，例如 `https://gateway.example/tenant/chat`，Gemini 可用 `https://gateway.example/v1beta/models/{model}:{action}`。计数和其它原生操作仍用 `base_url`。
+- `listen`: Defaults to `127.0.0.1:8788` and must be a loopback address.
+- Top-level `default` and `effort`: Default tier (`sonnet`) and reasoning effort (`high`) for legacy global Claude Code routing.
+- `[retry]`: `attempts`, `backoff_ms`, `response_timeout_ms`, `connect_timeout_ms`, and `retry_on`.
+- `[routes.<tier>]`: Legacy global Claude Code routes. Each of `fable`, `opus`, `sonnet`, `haiku`, and `subagent` can map to a `provider` and `model`.
+- `[agents.<id>]`: `default` points to a route under `[agents.<id>.routes.<name>]`. Independent profiles do not fall back to global routes. The name `default` is reserved for the global profile.
+- `template`: `generic`, `codex`, `claude`, or `agy`, independent of the profile name. Without an explicit template, legacy profiles named `claude`, `codex`, or `gemini` keep their original integration; other profiles use Generic. Claude Code uses `effort` and tier routes. `codex_reasoning_effort` is optional, as is `agy_context_window` (in tokens) for `agy` custom models.
+- `[providers.<name>]`: `label`, `base_url` (which can include a path prefix or API version), `key_env`, `default_model`, `models`, `auth`, and `note`. `protocol` defaults to `anthropic` for compatibility. Authentication can be `bearer`, `x-api-key`, `x-goog-api-key`, `api-key`, or `none`; Gemini defaults to `x-goog-api-key` and other protocols to `bearer`.
+- `endpoint`: Overrides the complete upstream URL for generation requests. For example, `https://gateway.example/tenant/chat`, or `https://gateway.example/v1beta/models/{model}:{action}` for Gemini. Token counting and other native operations still use `base_url`.
 
-`alkanetd` 按 `config.toml` 的 `(mtime, len)` 自动热加载；若 `config.toml` 不存在且存在旧版 `routes.json` + `providers.json`，则自动回退读取旧版 JSON 配置。
+The daemon reloads configuration when `config.toml`'s modification time or size changes. If `config.toml` is absent, it falls back to the legacy `routes.json` and `providers.json` files when available.
 
-## 3. 多协议转换
+## 3. Protocol conversion
 
-按 HTTP 路径识别 Anthropic Messages、OpenAI Chat Completions、OpenAI Responses 与 Gemini `generateContent`。同协议保留原生字段和响应字节；跨协议支持四种入口与四种上游的任意组合，包括文本、系统提示、可映射的图像输入、客户端函数工具与工具结果、主要结束原因和用量。SSE 增量转发文本和工具参数；遇到断流会发错误事件。Responses 的客户端自定义工具通过文本 `input` 字段映射到函数工具；Gemini 的完整工具参数一次性发送，且跨协议回传时按 Agent、供应商和模型在内存中保留近期工具签名，不落盘。
+Alkanet recognizes Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, and Gemini `generateContent` by their HTTP paths. Same-protocol forwarding preserves native fields and response bytes. Cross-protocol conversion works between any of the four client and upstream protocols for text, system prompts, representable image inputs, client-side function tools and results, common finish reasons, and usage.
 
-跨协议接入使用完整会话历史、单候选、HTTP JSON 或 SSE。供应商托管工具、WebSocket、Responses 的 `previous_response_id` / `conversation` / `background`、Gemini 的 `cachedContent`、私有推理状态及其它没有对应格式的专属能力，应使用同协议上游。跨协议计数优先调用支持计数的上游；没有计数端点时按请求体字节数估算。调用者可用 `Authorization: Bearer`、`x-api-key` 或 `x-goog-api-key` 携带本地 token，Gemini 原生路径也接受 `?key=`。
+SSE conversion streams text and tool arguments and sends an error event if the stream ends prematurely. Responses custom tools map to functions through a text `input` field. Gemini receives complete tool arguments at once. For cross-protocol follow-up calls, recent Gemini tool signatures are kept in memory per agent, provider, and model, without writing them to disk.
 
-## 4. 模式切换与 settings 回滚
+Cross-protocol requests need full conversation history, a single candidate, and HTTP JSON or SSE. Use a same-protocol upstream for provider-hosted tools, WebSocket transport, Responses `previous_response_id`, `conversation` or `background`, Gemini `cachedContent`, private reasoning state, and other features with no equivalent. The router calls supported upstream token-count endpoints when available and otherwise estimates by request size. Clients can send the local token in `Authorization: Bearer`, `x-api-key`, or `x-goog-api-key`; native Gemini paths also accept `?key=`.
 
-`aknt on` 首次从非路由状态启用时，将受管环境变量与顶层 `model` 的原值快照到 `$ALKANET_HOME/settings.previous.json`（权限 600），每次改写前备份为 `<settings>.alkanet.bak`（权限 600）。`aknt off` 移除受管值、恢复前状态并删除 `settings.previous.json`，保留路由期间新增的未受管配置。
+## 4. Integrations and settings restoration
 
-`aknt agent on --agent claude` 走相同的 Claude Code 快照和备份流程，使用独立档案。Codex 和 Gemini CLI 的 `agent run` 使用启动参数或子进程环境。自定义 Agent 用 `aknt agent endpoint --agent <name>` 查询接入地址。迁移只复制 Alkanet 的路由配置，多个 Agent 可以引用同一加密供应商密钥池，也可以使用不同的供应商和密钥池。
+The first `aknt on` from a non-router state saves the previous managed environment variables and top-level `model` to `$ALKANET_HOME/settings.previous.json` with mode `0600`. Before changing the settings, Alkanet also writes `<settings>.alkanet.bak`. `aknt off` removes the managed values, restores that snapshot, and deletes the snapshot file while keeping unrelated settings added during routing.
 
-## 5. 密钥库与安全边界
+`aknt agent on --agent <name>` uses the same backup workflow for a named Claude Code profile. For Codex, `agy`, and Gemini CLI, `agent run` passes settings through session arguments or child-process environment variables. `agy` uses `--settings` with a temporary configuration file. Generic profiles use the URLs shown by `aknt agent endpoint --agent <name>`. Profile migration copies routing configuration; profiles can share a provider's encrypted key pool or use different providers and pools.
 
-- `keys.enc` 采用 AES-256-GCM 加密，保留对 0.1/0.2 密钥库格式与 `ccms-keystore:<version>:<mode>` AAD 的完全兼容；支持 `keyfile`（`keystore.key`）与 `passphrase`（`ALKANET_KEYSTORE_PASSPHRASE` / `CCMS_KEYSTORE_PASSPHRASE`，scrypt N=16384, r=8, p=1）两种模式。
-- 所有写事务与 `rekey` 均持有 `keystore.lock` 排他锁并带 journal 恢复机制。
-- `router.token` 为每个配置目录随机生成的 32 字节 base64url token（权限 600）。
-- 默认不继承系统 `http_proxy`；需要上游代理时显式设置 `ALKANET_PROXY`（兼容 `CCMS_PROXY`）。
-- 旧版 CLI 可能曾将缺省的 `key_env_pool` 写成空字符串。如果旧密钥实际保存在空名称的池中，无法确定它属于哪个供应商；请用 `aknt key add --provider <name> --stdin` 将其加入明确的供应商池。
+## 5. Key vault and security boundaries
 
-## 6. 平台验证范围
+- `keys.enc` uses AES-256-GCM and remains compatible with vault formats 0.1 and 0.2 and the `ccms-keystore:<version>:<mode>` AAD. Supported modes are `keyfile` (`keystore.key`) and `passphrase` (`ALKANET_KEYSTORE_PASSPHRASE` or `CCMS_KEYSTORE_PASSPHRASE`, using scrypt with N=16384, r=8, p=1).
+- Writes and `rekey` hold an exclusive `keystore.lock` and use a journal for recovery.
+- Each configuration directory gets its own random 32-byte base64url `router.token` with mode `0600`.
+- The daemon does not inherit system `http_proxy` settings. Set `ALKANET_PROXY` (or legacy `CCMS_PROXY`) to use an upstream proxy.
+- An older CLI could have stored an unset `key_env_pool` as an empty string. If a key ended up in an unnamed pool, Alkanet cannot determine its provider. Re-add the key to the intended pool with `aknt key add --provider <name> --stdin`.
 
-- Linux / WSL：完整运行 `cargo fmt`、`cargo clippy`、`cargo test`、`go vet`、`go test`、release 构建及 `./scripts/validate.sh` 隔离验证。
-- Windows 原生：已验证 `alkanetd` clippy / 单元测试 / 端到端测试与 `aknt.exe` 交叉编译。
-- macOS：走 Unix 分支，未在真机编译（仅代码审查）。
+## 6. Platform verification
+
+- **Windows**: Run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --all-targets`, `go vet ./...`, and `go test ./...`.
+- **Linux / WSL**: The same checks apply. After building, `./scripts/validate.sh` (retained in the development workspace) can verify an isolated runtime.
+- **macOS**: Uses the Unix implementation; testing on a physical Mac has not yet been done.

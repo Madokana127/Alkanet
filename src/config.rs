@@ -113,7 +113,15 @@ pub struct Agent {
     pub default: String,
     #[serde(default = "default_effort")]
     pub effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub template: String,
     pub routes: BTreeMap<String, Route>,
+}
+
+impl Agent {
+    pub fn uses_claude_tiers(&self, name: &str) -> bool {
+        self.template == "claude" || (self.template.is_empty() && name == "claude")
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -236,6 +244,12 @@ fn validate_agents(agents: &BTreeMap<String, Agent>) -> Result<()> {
     for (name, agent) in agents {
         if name == "default" || !valid_route_name(name) {
             bail!("invalid agent name: {name:?}");
+        }
+        if !matches!(
+            agent.template.as_str(),
+            "" | "generic" | "codex" | "claude" | "agy" | "gemini"
+        ) {
+            bail!("unknown template for agent {name}: {:?}", agent.template);
         }
         if !agent.routes.contains_key(&agent.default) {
             bail!(

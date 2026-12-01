@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
+	"net/url"
 	"os/exec"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -77,14 +76,7 @@ func cmdAgent() *cobra.Command {
 				if !ok {
 					return fmt.Errorf("agent %s is not configured", endpointName)
 				}
-				base := agentBase(cfg.Listen, endpointName)
-				fmt.Printf("Anthropic Base URL        %s\n", base)
-				fmt.Printf("OpenAI Base URL           %s/v1\n", base)
-				fmt.Printf("OpenAI Chat Completions   %s/v1/chat/completions\n", base)
-				fmt.Printf("OpenAI Responses          %s/v1/responses\n", base)
-				fmt.Printf("Gemini Base URL           %s\n", base)
-				fmt.Printf("Gemini generateContent    %s/v1beta/models/alkanet-%s:generateContent\n", base, profile.Default)
-				fmt.Printf("Default Model             alkanet-%s\nLocal Token File          %s\n", profile.Default, p.RouterToken)
+				printAgentEndpoints(cmd.OutOrStdout(), p, cfg.Listen, endpointName, profile)
 				return nil
 			})
 		},
@@ -93,19 +85,13 @@ func cmdAgent() *cobra.Command {
 		Use: "on", Short: "Connect Claude Code to its independent route",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if onName != "claude" {
-				return errors.New("agent on only supports --agent claude; use agent run for Codex or Gemini")
-			}
-			return enableClaudeAgent()
+			return enableClaudeAgent(onName)
 		},
 	}
 	off := &cobra.Command{
 		Use: "off", Short: "Disconnect Claude Code and restore its settings",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if offName != "claude" {
-				return errors.New("agent off only supports --agent claude")
-			}
 			p, err := config.LoadPaths()
 			if err != nil {
 				return err
@@ -118,12 +104,16 @@ func cmdAgent() *cobra.Command {
 				fmt.Println("Claude Code is not connected to Alkanet.")
 				return nil
 			}
+			active, err := url.Parse(settings.BaseURL(st))
+			if err != nil || (active.Path != "/agents/"+offName && !(offName == "claude" && active.Path == "")) {
+				return errors.New("Claude Code is linked to a different profile")
+			}
 			return restoreClaude(p)
 		},
 	}
 	run := &cobra.Command{
 		Use: "run", Short: "Launch a client; pass client arguments after --",
-		Long:    "Launch Codex or Gemini through its independent route. Put client arguments after --.",
+		Long:    "Launch a Codex, Antigravity CLI (agy), or legacy Gemini CLI profile. Put client arguments after --.",
 		Example: `aknt agent run --agent codex -- exec "Say hello"`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 0 && cmd.ArgsLenAtDash() != 0 {
@@ -144,9 +134,9 @@ func cmdAgent() *cobra.Command {
 	}{
 		{use, &useName, "Switch routes for agent `name`"},
 		{endpoint, &endpointName, "Show endpoints for agent `name`, or default"},
-		{on, &onName, "Connect agent `name`: claude"},
-		{off, &offName, "Disconnect agent `name`: claude"},
-		{run, &runName, "Launch agent `name`: codex or gemini"},
+		{on, &onName, "Connect Claude Code profile `name`"},
+		{off, &offName, "Disconnect the linked Claude Code profile `name`"},
+		{run, &runName, "Launch client for profile `name`"},
 	} {
 		entry.cmd.Flags().StringVarP(entry.name, "agent", "a", "", entry.help)
 		_ = entry.cmd.MarkFlagRequired("agent")
@@ -199,13 +189,18 @@ func useAgent(name, provider, requestedModel string) error {
 		}
 		profile, ok := cfg.Agents[name]
 		if !ok {
-			profile = config.Agent{Default: cfg.Default, Effort: cfg.Effort, Routes: map[string]config.Route{cfg.Default: {}}}
+			defaultRoute := routeNameFromProvider(provider)
+			if profile.EffectiveTemplate(name) == config.TemplateClaude {
+				defaultRoute, profile.Effort = cfg.Default, cfg.Effort
+			}
+			profile.Default = defaultRoute
+			profile.Routes = map[string]config.Route{defaultRoute: {}}
 		}
 		route := config.Route{Provider: provider, Model: model}
 		for tier := range profile.Routes {
 			profile.Routes[tier] = route
 		}
-		if name == "claude" {
+		if profile.EffectiveTemplate(name) == config.TemplateClaude {
 			for _, tier := range config.Tiers {
 				profile.Routes[tier] = route
 			}
@@ -249,13 +244,14 @@ func migrateAgent(from, to string) error {
 }
 
 type agentStatus struct {
-	Name           string `json:"name"`
-	Executable     string `json:"executable,omitempty"`
-	Configured     bool   `json:"configured"`
-	SettingsLinked bool   `json:"settings_linked"`
-	URL            string `json:"base_url"`
-	LastSeen       string `json:"last_seen,omitempty"`
-	Protocol       string `json:"protocol,omitempty"`
+	Name           string               `json:"name"`
+	Template       config.AgentTemplate `json:"template"`
+	Executable     string               `json:"executable,omitempty"`
+	Configured     bool                 `json:"configured"`
+	SettingsLinked bool                 `json:"settings_linked"`
+	URL            string               `json:"base_url"`
+	LastSeen       string               `json:"last_seen,omitempty"`
+	Protocol       string               `json:"protocol,omitempty"`
 }
 
 func agentStatuses(p config.Paths, cfg config.AppConfig, health map[string]any) []agentStatus {
@@ -273,13 +269,14 @@ func agentStatuses(p config.Paths, cfg config.AppConfig, health map[string]any) 
 	claudeBase := settings.BaseURL(claudeSettings)
 	rows := make([]agentStatus, 0, len(names))
 	for _, name := range names {
-		_, configured := agentProfile(cfg, name)
-		row := agentStatus{Name: name, Configured: configured, URL: agentBase(cfg.Listen, name)}
-		if name == "claude" || name == "codex" || name == "gemini" {
-			row.Executable, _ = exec.LookPath(name)
+		profile, configured := agentProfile(cfg, name)
+		template := profile.EffectiveTemplate(name)
+		row := agentStatus{Name: name, Template: template, Configured: configured, URL: agentBase(cfg.Listen, name)}
+		if executable := templateExecutable(template); executable != "" && name != "default" {
+			row.Executable, _ = exec.LookPath(executable)
 		}
-		if name == "claude" {
-			row.SettingsLinked = claudeBase == row.URL || claudeBase == agentBase(cfg.Listen, "default")
+		if template == config.TemplateClaude && name != "default" {
+			row.SettingsLinked = claudeBase == row.URL || (name == "claude" && claudeBase == agentBase(cfg.Listen, "default"))
 			if row.SettingsLinked {
 				row.URL = claudeBase
 			}
@@ -338,9 +335,12 @@ func ensureAgentRouter(p config.Paths, listen string) error {
 	return nil
 }
 
-func enableClaudeAgent() error {
+func enableClaudeAgent(name string) error {
 	return withAgentConfig(func(p config.Paths, cfg config.AppConfig) error {
-		if _, ok := cfg.Agents["claude"]; !ok {
+		if _, ok := cfg.Agents[name]; !ok {
+			if name != "claude" {
+				return fmt.Errorf("Claude Code profile %s is not configured", name)
+			}
 			if err := migrateAgent("default", "claude"); err != nil {
 				return err
 			}
@@ -350,6 +350,10 @@ func enableClaudeAgent() error {
 				return err
 			}
 		}
+		profile := cfg.Agents[name]
+		if profile.EffectiveTemplate(name) != config.TemplateClaude {
+			return errors.New("agent on requires a Claude Code profile; select the Claude Code template in aknt setup")
+		}
 		if err := ensureAgentRouter(p, cfg.Listen); err != nil {
 			return err
 		}
@@ -357,60 +361,10 @@ func enableClaudeAgent() error {
 		if err != nil {
 			return err
 		}
-		profile := cfg.Agents["claude"]
-		if err := settings.Enable(p, agentBase(cfg.Listen, "claude"), profile.Effort, profile.Default, token); err != nil {
+		if err := settings.Enable(p, agentBase(cfg.Listen, name), profile, token); err != nil {
 			return err
 		}
-		fmt.Println("Claude Code is connected to its independent route. Start a new session or run aknt agent off --agent claude to disconnect.")
+		fmt.Printf("Claude Code is connected to %s. Start a new session or run aknt agent off --agent %s to disconnect.\n", name, name)
 		return nil
 	})
-}
-
-func runAgent(p config.Paths, cfg config.AppConfig, name string, args []string) error {
-	if name != "codex" && name != "gemini" {
-		return errors.New("agent run supports codex and gemini; use agent endpoint for other clients")
-	}
-	profile, ok := agentProfile(cfg, name)
-	if !ok {
-		return fmt.Errorf("%s is not configured; run aknt agent migrate --from default --to %s or aknt agent use --agent %s --provider <name>", name, name, name)
-	}
-	bin, err := exec.LookPath(name)
-	if err != nil {
-		return err
-	}
-	if err := ensureAgentRouter(p, cfg.Listen); err != nil {
-		return err
-	}
-	token, err := settings.EnsureRouterToken(p)
-	if err != nil {
-		return err
-	}
-	base := agentBase(cfg.Listen, name)
-	model := "alkanet-" + profile.Default
-	var cmd *exec.Cmd
-	noProxy := strings.Trim(os.Getenv("NO_PROXY")+",localhost,127.0.0.1,::1", ",")
-	env := append(os.Environ(), "NO_PROXY="+noProxy, "no_proxy="+noProxy)
-	if name == "codex" {
-		overrides := []string{
-			"-c", `model_provider="alkanet"`,
-			"-c", `model="` + model + `"`,
-			"-c", `model_providers.alkanet.name="Alkanet"`,
-			"-c", `model_providers.alkanet.base_url="` + base + `/v1"`,
-			"-c", `model_providers.alkanet.wire_api="responses"`,
-			"-c", `model_providers.alkanet.env_key="ALKANET_ROUTER_TOKEN"`,
-			"-c", `model_providers.alkanet.supports_websockets=false`,
-			"-c", `web_search="disabled"`,
-		}
-		cmd = exec.Command(bin, append(overrides, args...)...)
-		env = append(env, "ALKANET_ROUTER_TOKEN="+token)
-	} else {
-		cmd = exec.Command(bin, args...)
-		env = append(env,
-			"GOOGLE_GEMINI_BASE_URL="+base, "GEMINI_API_KEY="+token, "GOOGLE_API_KEY="+token,
-			"GOOGLE_GENAI_USE_GCA=false", "GOOGLE_GENAI_USE_VERTEXAI=false", "GEMINI_MODEL="+model,
-		)
-	}
-	cmd.Env = env
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return cmd.Run()
 }

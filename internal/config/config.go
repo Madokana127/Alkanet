@@ -191,10 +191,39 @@ func (p Provider) EffectiveAuth() string {
 	}
 }
 
+type AgentTemplate string
+
+const (
+	TemplateGeneric AgentTemplate = "generic"
+	TemplateCodex   AgentTemplate = "codex"
+	TemplateClaude  AgentTemplate = "claude"
+	TemplateAgy     AgentTemplate = "agy"
+	TemplateGemini  AgentTemplate = "gemini" // Legacy Gemini CLI launcher.
+)
+
 type Agent struct {
-	Default string           `toml:"default" json:"default"`
-	Effort  string           `toml:"effort" json:"effort"`
-	Routes  map[string]Route `toml:"routes" json:"routes"`
+	Default              string           `toml:"default" json:"default"`
+	Effort               string           `toml:"effort,omitempty" json:"effort,omitempty"`
+	Template             AgentTemplate    `toml:"template,omitempty" json:"template,omitempty"`
+	CodexReasoningEffort string           `toml:"codex_reasoning_effort,omitempty" json:"codex_reasoning_effort,omitempty"`
+	AgyContextWindow     int              `toml:"agy_context_window,omitempty" json:"agy_context_window,omitempty"`
+	Routes               map[string]Route `toml:"routes" json:"routes"`
+}
+
+func (a Agent) EffectiveTemplate(name string) AgentTemplate {
+	if a.Template != "" {
+		return a.Template
+	}
+	switch name {
+	case "default", "claude":
+		return TemplateClaude
+	case "codex":
+		return TemplateCodex
+	case "gemini":
+		return TemplateGemini
+	default:
+		return TemplateGeneric
+	}
 }
 
 func ValidRouteName(name string) bool {
@@ -319,6 +348,19 @@ func (cfg AppConfig) validate() error {
 		if name == "default" || !ValidRouteName(name) {
 			return fmt.Errorf("invalid agent name: %q", name)
 		}
+		switch agent.Template {
+		case "", TemplateGeneric, TemplateCodex, TemplateClaude, TemplateAgy, TemplateGemini:
+		default:
+			return fmt.Errorf("unknown template for agent %s: %q", name, agent.Template)
+		}
+		switch agent.CodexReasoningEffort {
+		case "", "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		default:
+			return fmt.Errorf("invalid Codex reasoning effort for agent %s: %q", name, agent.CodexReasoningEffort)
+		}
+		if agent.AgyContextWindow < 0 {
+			return fmt.Errorf("agy context window for agent %s must not be negative", name)
+		}
 		if _, ok := agent.Routes[agent.Default]; !ok {
 			return fmt.Errorf("agent %s has no route named %s for its default", name, agent.Default)
 		}
@@ -354,7 +396,7 @@ func applyDefaults(cfg *AppConfig) {
 		if agent.Default == "" {
 			agent.Default = "sonnet"
 		}
-		if agent.Effort == "" {
+		if agent.Effort == "" && agent.EffectiveTemplate(name) == TemplateClaude {
 			agent.Effort = "high"
 		}
 		cfg.Agents[name] = agent

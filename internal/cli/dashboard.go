@@ -22,7 +22,7 @@ func runDashboard(out io.Writer, p config.Paths) error {
 	shown := false
 	for _, row := range agentStatuses(p, cfg, nil) {
 		connected := row.Configured
-		if row.Name == "claude" {
+		if row.Template == config.TemplateClaude {
 			connected = row.SettingsLinked
 		}
 		if row.Name == "default" || !connected {
@@ -56,18 +56,24 @@ func runAgentDashboard(out io.Writer, p config.Paths, cfg config.AppConfig, name
 func printAgentDashboard(out io.Writer, p config.Paths, cfg config.AppConfig, row agentStatus) {
 	profileName, profile := dashboardProfile(cfg, row)
 	title, endpoint, protocol := row.Name, agentBase(cfg.Listen, profileName), protocolLabel(row.Protocol)
-	switch row.Name {
-	case "claude":
+	switch row.Template {
+	case config.TemplateClaude:
+		if row.Name == "default" {
+			break
+		}
 		title, protocol = "Claude Code", "Anthropic Messages"
-	case "codex":
+	case config.TemplateCodex:
 		title, protocol = "Codex", "OpenAI Responses"
 		endpoint += "/v1"
-	case "gemini":
+	case config.TemplateGemini:
 		title, protocol = "Gemini CLI", "Gemini"
+	case config.TemplateAgy:
+		title, protocol = "Antigravity CLI (agy)", "Gemini"
 	}
 
 	style := term.DetectOutput(out)
 	fmt.Fprintln(out, style.Bold(title))
+	fmt.Fprintf(out, "Profile: %s\n", row.Name)
 	fmt.Fprintf(out, "Providers: %s\n", routeProviders(profile.Routes))
 	fmt.Fprintf(out, "Base URL: %s\n", endpoint)
 	if protocol != "" {
@@ -76,7 +82,7 @@ func printAgentDashboard(out io.Writer, p config.Paths, cfg config.AppConfig, ro
 	if row.LastSeen != "" {
 		fmt.Fprintf(out, "Last Seen: %s\n", row.LastSeen)
 	}
-	if row.Name == "claude" {
+	if row.Template == config.TemplateClaude && row.Name != "default" {
 		connection := "Not linked"
 		if row.SettingsLinked {
 			connection = "Linked"
@@ -90,7 +96,7 @@ func printAgentDashboard(out io.Writer, p config.Paths, cfg config.AppConfig, ro
 		return
 	}
 
-	if row.Name == "codex" || row.Name == "gemini" {
+	if templateExecutable(row.Template) != "" && row.Name != "default" {
 		client := row.Executable
 		if client == "" {
 			client = "Not found on PATH"
@@ -99,6 +105,19 @@ func printAgentDashboard(out io.Writer, p config.Paths, cfg config.AppConfig, ro
 	}
 	if route, ok := profile.Routes[profile.Default]; ok {
 		fmt.Fprintf(out, "Default Model: %s/%s\n", route.Provider, route.Model)
+	}
+	switch row.Template {
+	case config.TemplateCodex:
+		effort := profile.CodexReasoningEffort
+		if effort == "" {
+			effort = "Client default"
+		}
+		fmt.Fprintf(out, "Reasoning Effort: %s\n", effort)
+	case config.TemplateAgy:
+		fmt.Fprintln(out, "Authentication: Gemini API key (per session)")
+		if profile.AgyContextWindow > 0 {
+			fmt.Fprintf(out, "Context Window: %d tokens\n", profile.AgyContextWindow)
+		}
 	}
 }
 

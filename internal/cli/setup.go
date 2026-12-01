@@ -74,6 +74,10 @@ func (w setupWizard) linkProviders() error {
 	if err != nil {
 		return err
 	}
+	template, err := w.configureTemplate(cfg, agent)
+	if err != nil {
+		return err
+	}
 
 	for {
 		cfg, err = config.Load(w.paths)
@@ -81,14 +85,21 @@ func (w setupWizard) linkProviders() error {
 			return err
 		}
 		title := "Link a provider to " + agent
-		if len(cfg.Agents[agent].Routes) > 0 {
+		profile, configured := cfg.Agents[agent]
+		if configured {
 			title = "Link another provider to " + agent + "?"
+		} else {
+			profile = template
 		}
 		var actions []huh.Option[string]
 		if len(cfg.Providers) > 0 {
 			actions = append(actions, huh.NewOption("Link an existing provider", "existing"))
 		}
-		actions = append(actions, huh.NewOption("Add a new provider", "new"), huh.NewOption("Finish setup", "done"))
+		actions = append(actions, huh.NewOption("Add a new provider", "new"))
+		if configured && len(profile.Routes) > 1 {
+			actions = append(actions, huh.NewOption("Choose the default route", "default"))
+		}
+		actions = append(actions, huh.NewOption("Finish setup", "done"))
 		action, err := w.choose(title, actions)
 		if err != nil {
 			return err
@@ -96,6 +107,12 @@ func (w setupWizard) linkProviders() error {
 		if action == "done" {
 			w.printSummary(cfg, agent)
 			return nil
+		}
+		if action == "default" {
+			if err := w.chooseDefaultRoute(agent, profile); err != nil {
+				return err
+			}
+			continue
 		}
 
 		var selected setupProvider
@@ -119,11 +136,22 @@ func (w setupWizard) linkProviders() error {
 		if err != nil {
 			return err
 		}
+		var tier setupTier
+		if profile.EffectiveTemplate(agent) == config.TemplateClaude {
+			var assign bool
+			tier, assign, err = w.chooseClaudeTier(profile, config.Route{Provider: selected.name, Model: model})
+			if err != nil {
+				return err
+			}
+			if !assign {
+				continue
+			}
+		}
 		key, err := w.providerKey(selected)
 		if err != nil {
 			return err
 		}
-		alias, err := linkSetupProvider(w.paths, agent, selected, model, key != "")
+		alias, err := linkSetupProvider(w.paths, agent, profile, selected, model, key != "", tier)
 		if err != nil {
 			return err
 		}
@@ -163,7 +191,11 @@ func (w setupWizard) selectAgent(cfg config.AppConfig) (string, error) {
 }
 
 func (w setupWizard) choose(title string, options []huh.Option[string]) (string, error) {
-	value := options[0].Value
+	return w.chooseInitial(title, options, options[0].Value)
+}
+
+func (w setupWizard) chooseInitial(title string, options []huh.Option[string], initial string) (string, error) {
+	value := initial
 	field := huh.NewSelect[string]().Title(title).Options(options...).Value(&value).Height(min(len(options)+2, 12))
 	err := w.form(field)
 	return value, err
@@ -200,6 +232,7 @@ func (w setupWizard) printSummary(cfg config.AppConfig, agent string) {
 	}
 	sort.Strings(aliases)
 	fmt.Fprintf(w.out, "\n%s\n", w.style.Bold("Setup complete: "+agent))
+	fmt.Fprintf(w.out, "Template: %s\n", templateLabel(profile.EffectiveTemplate(agent)))
 	fmt.Fprintf(w.out, "Base URL: %s\n", agentBase(cfg.Listen, agent))
 	for _, alias := range aliases {
 		route := profile.Routes[alias]
@@ -209,11 +242,18 @@ func (w setupWizard) printSummary(cfg config.AppConfig, agent string) {
 		}
 		fmt.Fprintf(w.out, "  alkanet-%s -> %s/%s%s\n", alias, route.Provider, route.Model, suffix)
 	}
-	fmt.Fprintln(w.out, "To start the router: aknt router start")
+	switch profile.EffectiveTemplate(agent) {
+	case config.TemplateClaude:
+		fmt.Fprintf(w.out, "To connect Claude Code: aknt agent on --agent %s\n", agent)
+	case config.TemplateCodex, config.TemplateAgy, config.TemplateGemini:
+		fmt.Fprintf(w.out, "To launch the client: aknt agent run --agent %s\n", agent)
+	default:
+		fmt.Fprintln(w.out, "To start the router: aknt router start")
+	}
 	fmt.Fprintf(w.out, "For client URLs and the local token file: aknt agent endpoint --agent %s\n", agent)
 }
 
-func linkSetupProvider(paths config.Paths, agent string, selected setupProvider, model string, addKey bool) (string, error) {
+func linkSetupProvider(paths config.Paths, agent string, selectedProfile config.Agent, selected setupProvider, model string, addKey bool, tier setupTier) (string, error) {
 	var alias string
 	err := config.Update(paths, func(cfg *config.AppConfig) error {
 		provider, exists := cfg.Providers[selected.name]
@@ -236,10 +276,20 @@ func linkSetupProvider(paths config.Paths, agent string, selected setupProvider,
 
 		profile, ok := cfg.Agents[agent]
 		if !ok {
-			profile = config.Agent{Effort: cfg.Effort, Routes: make(map[string]config.Route)}
+			profile = selectedProfile
+			profile.Routes = make(map[string]config.Route)
+		} else if profile.EffectiveTemplate(agent) != selectedProfile.EffectiveTemplate(agent) {
+			return errors.New("the agent template changed; reopen setup to link the provider")
 		}
 		route := config.Route{Provider: selected.name, Model: model}
 		alias = setupRouteAlias(profile, route)
+		if tier.name != "" {
+			current, exists := profile.Routes[tier.name]
+			if exists != tier.occupied || current != tier.previous {
+				return errors.New("the Claude Code tier changed; reopen setup to link the provider")
+			}
+			alias = tier.name
+		}
 		profile.Routes[alias] = route
 		if !ok {
 			profile.Default = alias
@@ -265,6 +315,9 @@ func setupRouteAlias(profile config.Agent, route config.Route) string {
 	}
 
 	base := routeNameFromProvider(route.Provider)
+	if profile.Template == config.TemplateClaude && config.IsTier(base) {
+		base += "-model"
+	}
 	alias := base
 	for i := 2; ; i++ {
 		if _, taken := profile.Routes[alias]; !taken {

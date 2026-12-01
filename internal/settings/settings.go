@@ -116,7 +116,7 @@ func UsesRouter(root map[string]any) bool {
 	return local && hasToken && (isRouterModel(m1) || isRouterModel(m2))
 }
 
-func Enable(p config.Paths, base, effort, defaultTier, token string) error {
+func Enable(p config.Paths, base string, profile config.Agent, token string) error {
 	root, err := Read(p.Settings)
 	if err != nil {
 		return err
@@ -160,19 +160,25 @@ func Enable(p config.Paths, base, effort, defaultTier, token string) error {
 	delete(env, "ANTHROPIC_API_KEY")
 	env["ANTHROPIC_BASE_URL"] = base
 	env["ANTHROPIC_AUTH_TOKEN"] = token
-	env["ANTHROPIC_MODEL"] = "alkanet-" + defaultTier
-	env["ANTHROPIC_SMALL_FAST_MODEL"] = "alkanet-haiku"
-	for _, tier := range []string{"fable", "opus", "sonnet", "haiku"} {
-		env["ANTHROPIC_DEFAULT_"+strings.ToUpper(tier)+"_MODEL"] = "alkanet-" + tier
+	alias := func(tier string) string {
+		if _, ok := profile.Routes[tier]; !ok {
+			tier = profile.Default
+		}
+		return "alkanet-" + tier
 	}
-	env["CLAUDE_CODE_SUBAGENT_MODEL"] = "alkanet-subagent"
-	if strings.TrimSpace(effort) != "" {
-		env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
+	env["ANTHROPIC_MODEL"] = alias(profile.Default)
+	env["ANTHROPIC_SMALL_FAST_MODEL"] = alias("haiku")
+	for _, tier := range []string{"fable", "opus", "sonnet", "haiku"} {
+		env["ANTHROPIC_DEFAULT_"+strings.ToUpper(tier)+"_MODEL"] = alias(tier)
+	}
+	env["CLAUDE_CODE_SUBAGENT_MODEL"] = alias("subagent")
+	if strings.TrimSpace(profile.Effort) != "" {
+		env["CLAUDE_CODE_EFFORT_LEVEL"] = profile.Effort
 	}
 	env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
 
 	if m, ok := root["model"].(string); ok && (m == "" || m == "haiku") {
-		root["model"] = "alkanet-" + defaultTier
+		root["model"] = alias(profile.Default)
 	}
 
 	_ = os.MkdirAll(filepath.Dir(p.Settings), 0o700)

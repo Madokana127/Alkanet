@@ -25,7 +25,7 @@ import (
 	"github.com/Madokana127/alkanet/internal/term"
 )
 
-const Version = "1.1.67"
+const Version = "1.1.325"
 
 func NewRootCmd() *cobra.Command {
 	root := &cobra.Command{
@@ -112,7 +112,8 @@ func cmdOn() *cobra.Command {
 				return err
 			}
 			base := "http://" + cfg.Listen
-			if err := settings.Enable(p, base, cfg.Effort, cfg.Default, tok); err != nil {
+			profile := config.Agent{Default: cfg.Default, Effort: cfg.Effort, Routes: cfg.Routes}
+			if err := settings.Enable(p, base, profile, tok); err != nil {
 				return err
 			}
 			fmt.Println(s.Ok("Routing enabled"))

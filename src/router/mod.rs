@@ -718,11 +718,12 @@ where
     }
 }
 
-/// 档位解析：先认 `ccms-<tier>` 哨兵名，再认模型名里的档位关键字，最后落到默认档位。
+/// Exact aliases work for every agent; Claude profiles also resolve tier keywords.
 fn resolve_tier(
     model: &str,
     routes: &BTreeMap<String, Route>,
     default: &str,
+    claude_tiers: bool,
     legacy: bool,
 ) -> String {
     let lower = model.to_ascii_lowercase();
@@ -733,9 +734,11 @@ fn resolve_tier(
     if routes.contains_key(bare) {
         return bare.to_string();
     }
-    for tier in TIERS {
-        if lower.contains(tier) && (legacy || routes.contains_key(tier)) {
-            return tier.to_string();
+    if claude_tiers {
+        for tier in TIERS {
+            if lower.contains(tier) && (legacy || routes.contains_key(tier)) {
+                return tier.to_string();
+            }
         }
     }
     default.into()
@@ -809,11 +812,15 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     }
 
     let (routes, providers) = state.snapshot();
-    let (route_table, default) = if agent == "default" && !parts.uri.path().starts_with("/agents/")
-    {
-        (&routes.routes, routes.default.as_str())
+    let legacy = agent == "default" && !parts.uri.path().starts_with("/agents/");
+    let (route_table, default, claude_tiers) = if legacy {
+        (&routes.routes, routes.default.as_str(), true)
     } else if let Some(profile) = routes.agents.get(agent) {
-        (&profile.routes, profile.default.as_str())
+        (
+            &profile.routes,
+            profile.default.as_str(),
+            profile.uses_claude_tiers(agent),
+        )
     } else {
         return error(
             StatusCode::NOT_FOUND,
@@ -863,7 +870,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
         .or_else(|| json_body.as_ref().and_then(|value| value["model"].as_str()))
         .unwrap_or("")
         .to_string();
-    let tier = resolve_tier(&requested_model, route_table, default, agent == "default");
+    let tier = resolve_tier(&requested_model, route_table, default, claude_tiers, legacy);
 
     let Some(route) = route_table.get(&tier).cloned() else {
         state.log(&format!("{tier} has no route; returning 503"));
@@ -1439,12 +1446,20 @@ mod tests {
     #[test]
     fn tier_resolution_prefers_sentinel() {
         let cfg = config_with_default();
-        let resolve = |model| resolve_tier(model, &cfg.routes, &cfg.default, true);
+        let resolve = |model| resolve_tier(model, &cfg.routes, &cfg.default, true, true);
         assert_eq!(resolve("ccms-opus"), "opus");
         assert_eq!(resolve("claude-opus-4-1"), "opus");
         assert_eq!(resolve("ccms-haiku"), "haiku");
         assert_eq!(resolve(""), "sonnet");
         assert_eq!(resolve("unknown-model"), "sonnet");
+        assert_eq!(
+            resolve_tier("claude-opus-4-1", &cfg.routes, &cfg.default, false, false),
+            "sonnet"
+        );
+        assert_eq!(
+            resolve_tier("alkanet-opus", &cfg.routes, &cfg.default, false, false),
+            "opus"
+        );
     }
 
     #[test]
