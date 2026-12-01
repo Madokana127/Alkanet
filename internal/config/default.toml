@@ -1,4 +1,4 @@
-# Alkanet 配置文件（支持热加载，改完保存立即生效）
+# Alkanet configuration. Changes reload automatically.
 listen = "127.0.0.1:8788"
 default = "sonnet"
 effort = "high"
@@ -37,7 +37,7 @@ key_env = "DEEPSEEK_API_KEY"
 default_model = "deepseek-v4-pro"
 models = ["deepseek-v4-pro", "deepseek-flash"]
 auth = "bearer"
-note = "官方 Anthropic 兼容端点"
+note = "Official Anthropic-compatible endpoint"
 
 [providers.kimi]
 label = "Kimi (Moonshot)"
@@ -46,13 +46,13 @@ key_env = "KIMI_API_KEY"
 default_model = "kimi-k3.1-pro"
 models = ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"]
 auth = "bearer"
-note = "可用 ID 以 aknt models kimi 为准"
+note = "Run aknt models --provider kimi for available model IDs"
 
 [providers.qwen]
-label = "千问 MaaS"
+label = "Qwen MaaS"
 base_url = "https://maas.qianwenaiapi.com/apps/anthropic"
 key_env = "QWEN_API_KEY"
 default_model = "qwen3-coder-plus"
 models = ["qwen3-coder-plus"]
 auth = "bearer"
-note = "阿里云百炼 MaaS 网关"
+note = "Alibaba Cloud Model Studio gateway"

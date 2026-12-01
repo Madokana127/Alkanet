@@ -40,7 +40,8 @@ struct KeystoreLock {
 impl KeystoreLock {
     fn acquire(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).with_context(|| format!("创建密钥库目录 {}", dir.display()))?;
+            fs::create_dir_all(dir)
+                .with_context(|| format!("create vault directory {}", dir.display()))?;
         }
         let file = OpenOptions::new()
             .create(true)
@@ -48,10 +49,10 @@ impl KeystoreLock {
             .read(true)
             .write(true)
             .open(path)
-            .with_context(|| format!("打开密钥库锁失败: {}", path.display()))?;
+            .with_context(|| format!("open the vault lock: {}", path.display()))?;
         fsutil::set_mode(path, 0o600)?;
         <File as FileExt>::lock_exclusive(&file)
-            .with_context(|| format!("获取密钥库写锁失败: {}", path.display()))?;
+            .with_context(|| format!("acquire the vault write lock: {}", path.display()))?;
         Ok(Self { file })
     }
 }
@@ -121,14 +122,14 @@ impl Vault {
 
     fn read_meta(&self) -> Result<Meta> {
         let text = fs::read_to_string(&self.enc)
-            .with_context(|| format!("读取密钥库失败: {}", self.enc.display()))?;
+            .with_context(|| format!("read the vault: {}", self.enc.display()))?;
         let meta: Meta = serde_json::from_str(&text)
-            .with_context(|| format!("密钥库格式非法: {}", self.enc.display()))?;
+            .with_context(|| format!("invalid vault format: {}", self.enc.display()))?;
         if meta.version != VERSION {
-            bail!("不支持的密钥库版本 {}", meta.version);
+            bail!("unsupported vault version {}", meta.version);
         }
         if meta.cipher != ALGO {
-            bail!("不支持的加密算法 {}", meta.cipher);
+            bail!("unsupported cipher {}", meta.cipher);
         }
         Ok(meta)
     }
@@ -137,17 +138,19 @@ impl Vault {
         let text = fs::read_to_string(&self.keyfile).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 anyhow!(
-                    "主密钥文件缺失: {}（keys.enc 与 keystore.key 必须一起备份/迁移）",
+                    "missing master key file: {} (back up or move keys.enc and keystore.key together)",
                     self.keyfile.display()
                 )
             } else {
-                anyhow!("读取主密钥失败: {err}")
+                anyhow!("read the master key: {err}")
             }
         })?;
-        let bytes = B64.decode(text.trim()).context("主密钥不是合法的 base64")?;
+        let bytes = B64
+            .decode(text.trim())
+            .context("master key is not valid base64")?;
         if bytes.len() != KEY_LEN {
             bail!(
-                "主密钥文件损坏: {}（应为 {KEY_LEN} 字节 base64）",
+                "invalid master key file: {} (expected {KEY_LEN} bytes encoded as base64)",
                 self.keyfile.display()
             );
         }
@@ -167,14 +170,15 @@ impl Vault {
         if mode != "passphrase" {
             return self.keyfile_bytes();
         }
-        let pass = Self::passphrase()
-            .ok_or_else(|| anyhow!("该密钥库使用口令模式，但未设置 CCMS_KEYSTORE_PASSPHRASE"))?;
-        let salt = salt.ok_or_else(|| anyhow!("密钥库缺少 scrypt salt"))?;
+        let pass = Self::passphrase().ok_or_else(|| {
+            anyhow!("the vault requires a passphrase; set ALKANET_KEYSTORE_PASSPHRASE")
+        })?;
+        let salt = salt.ok_or_else(|| anyhow!("the vault is missing its scrypt salt"))?;
         let params = scrypt::Params::new(SCRYPT_LOG_N, 8, 1, KEY_LEN)
-            .map_err(|_| anyhow!("scrypt 参数非法"))?;
+            .map_err(|_| anyhow!("invalid scrypt parameters"))?;
         let mut out = vec![0u8; KEY_LEN];
         scrypt::scrypt(pass.as_bytes(), salt, &params, &mut out)
-            .map_err(|_| anyhow!("scrypt 派生失败"))?;
+            .map_err(|_| anyhow!("scrypt key derivation failed"))?;
         Ok(out)
     }
 
@@ -196,7 +200,7 @@ impl Vault {
                 Err(err) => last = Some(err),
             }
         }
-        Err(last.expect("循环至少执行一次"))
+        Err(last.expect("the loop runs at least once"))
     }
 
     fn load_locked(&self) -> Result<BTreeMap<String, String>> {
@@ -220,13 +224,12 @@ impl Vault {
             Ok(text) => text,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("读取 rekey 事务日志失败: {}", self.journal.display())
-                })
+                return Err(err)
+                    .with_context(|| format!("read the rekey journal: {}", self.journal.display()))
             }
         };
         let journal = serde_json::from_str(&text)
-            .with_context(|| format!("rekey 事务日志格式非法: {}", self.journal.display()))?;
+            .with_context(|| format!("invalid rekey journal format: {}", self.journal.display()))?;
         Ok(Some(journal))
     }
 
@@ -241,7 +244,7 @@ impl Vault {
             serde_json::to_vec(&journal)?.as_slice(),
             0o600,
         )
-        .with_context(|| format!("写入 rekey 事务日志失败: {}", self.journal.display()))
+        .with_context(|| format!("write the rekey journal: {}", self.journal.display()))
     }
 
     /// 事务中止或崩溃后的统一恢复入口；调用方必须持有写锁。
@@ -253,12 +256,12 @@ impl Vault {
             "committed" => self.clear_artifacts(true),
             "prepared" | "enc-written" => {
                 self.restore_old_pair(&journal).with_context(|| {
-                    "检测到未完成的主密钥轮换，恢复旧密钥失败（事务文件已保留，下次读取会重试）"
+                    "could not restore the old key after an incomplete rekey; the journal was kept for the next read"
                 })?;
                 self.clear_artifacts(false)
             }
             other => bail!(
-                "rekey 事务日志状态未知: {other:?}（{}）",
+                "unknown state in the rekey journal: {other:?} ({})",
                 self.journal.display()
             ),
         }
@@ -271,17 +274,16 @@ impl Vault {
             match fs::read(&self.enc_backup) {
                 Ok(bytes) => {
                     if let Err(err) = fsutil::write_atomic(&self.enc, &bytes, 0o600) {
-                        errors.push(format!("恢复 {} 失败: {err:#}", self.enc.display()));
+                        errors.push(format!("restore {}: {err:#}", self.enc.display()));
                     }
                 }
-                Err(err) => errors.push(format!(
-                    "读取备份 {} 失败: {err}",
-                    self.enc_backup.display()
-                )),
+                Err(err) => {
+                    errors.push(format!("read backup {}: {err}", self.enc_backup.display()))
+                }
             }
         } else if let Err(err) = fs::remove_file(&self.enc) {
             if err.kind() != ErrorKind::NotFound {
-                errors.push(format!("删除 {} 失败: {err}", self.enc.display()));
+                errors.push(format!("remove {}: {err}", self.enc.display()));
             }
         }
 
@@ -289,17 +291,16 @@ impl Vault {
             match fs::read(&self.key_backup) {
                 Ok(bytes) => {
                     if let Err(err) = fsutil::write_atomic(&self.keyfile, &bytes, 0o600) {
-                        errors.push(format!("恢复 {} 失败: {err:#}", self.keyfile.display()));
+                        errors.push(format!("restore {}: {err:#}", self.keyfile.display()));
                     }
                 }
-                Err(err) => errors.push(format!(
-                    "读取备份 {} 失败: {err}",
-                    self.key_backup.display()
-                )),
+                Err(err) => {
+                    errors.push(format!("read backup {}: {err}", self.key_backup.display()))
+                }
             }
         } else if let Err(err) = fs::remove_file(&self.keyfile) {
             if err.kind() != ErrorKind::NotFound {
-                errors.push(format!("删除 {} 失败: {err}", self.keyfile.display()));
+                errors.push(format!("remove {}: {err}", self.keyfile.display()));
             }
         }
 
@@ -325,7 +326,7 @@ impl Vault {
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => {
                     return Err(anyhow!(
-                        "清理密钥事务文件失败: 删除 {} 失败: {err}",
+                        "could not clean up rekey files: remove {}: {err}",
                         path.display()
                     ));
                 }
@@ -336,9 +337,9 @@ impl Vault {
 
     fn write_backup(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         fsutil::write_atomic(path, bytes, 0o600)?;
-        let check = fs::read(path).with_context(|| format!("复核备份失败: {}", path.display()))?;
+        let check = fs::read(path).with_context(|| format!("verify backup: {}", path.display()))?;
         if check != bytes {
-            bail!("备份不完整: {}", path.display());
+            bail!("incomplete backup: {}", path.display());
         }
         Ok(())
     }
@@ -349,15 +350,16 @@ impl Vault {
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("读取旧密钥库失败: {}", self.enc.display()))
+                    .with_context(|| format!("read the previous vault: {}", self.enc.display()))
             }
         };
         let old_key = match fs::read(&self.keyfile) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("读取旧主密钥失败: {}", self.keyfile.display()))
+                return Err(err).with_context(|| {
+                    format!("read the previous master key: {}", self.keyfile.display())
+                })
             }
         };
 
@@ -373,17 +375,20 @@ impl Vault {
     fn decrypt(&self) -> Result<BTreeMap<String, String>> {
         let meta = self.read_meta()?;
         let salt = match &meta.salt {
-            Some(text) => Some(B64.decode(text).context("密钥库 salt 非法")?),
+            Some(text) => Some(B64.decode(text).context("invalid vault salt")?),
             None => None,
         };
         let key = self.master_key(&meta.mode, salt.as_deref())?;
-        let iv = B64.decode(&meta.iv).context("密钥库 iv 非法")?;
-        let tag = B64.decode(&meta.tag).context("密钥库 tag 非法")?;
-        let mut data = B64.decode(&meta.data).context("密钥库 data 非法")?;
+        let iv = B64.decode(&meta.iv).context("invalid vault IV")?;
+        let tag = B64.decode(&meta.tag).context("invalid vault tag")?;
+        let mut data = B64
+            .decode(&meta.data)
+            .context("invalid encrypted vault data")?;
         if iv.len() != IV_LEN || tag.len() != TAG_LEN {
-            bail!("密钥库 iv/tag 长度非法");
+            bail!("invalid vault IV or tag length");
         }
-        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("主密钥长度非法"))?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("invalid master key length"))?;
         cipher
             .decrypt_in_place_detached(
                 Nonce::from_slice(&iv),
@@ -391,9 +396,13 @@ impl Vault {
                 &mut data,
                 Tag::from_slice(&tag),
             )
-            .map_err(|_| anyhow!("解密失败：主密钥不匹配、口令错误或密钥库已损坏"))?;
-        let map: BTreeMap<String, String> =
-            serde_json::from_slice(&data).context("密钥库内容不是合法的键值对象")?;
+            .map_err(|_| {
+                anyhow!(
+                    "could not decrypt the vault: wrong key, wrong passphrase, or corrupt vault"
+                )
+            })?;
+        let map: BTreeMap<String, String> = serde_json::from_slice(&data)
+            .context("vault contents are not a valid key-value object")?;
         Ok(map)
     }
 
@@ -406,10 +415,11 @@ impl Vault {
     ) -> Result<()> {
         let iv = random_bytes(IV_LEN)?;
         let mut data = serde_json::to_vec(map)?;
-        let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("主密钥长度非法"))?;
+        let cipher =
+            Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("invalid master key length"))?;
         let tag = cipher
             .encrypt_in_place_detached(Nonce::from_slice(&iv), aad(mode).as_slice(), &mut data)
-            .map_err(|_| anyhow!("加密失败"))?;
+            .map_err(|_| anyhow!("vault encryption failed"))?;
         let meta = Meta {
             version: VERSION,
             cipher: ALGO.into(),
@@ -436,7 +446,7 @@ impl Vault {
         if self.exists() {
             let meta = self.read_meta()?;
             let salt = match &meta.salt {
-                Some(text) => Some(B64.decode(text).context("密钥库 salt 非法")?),
+                Some(text) => Some(B64.decode(text).context("invalid vault salt")?),
                 None => None,
             };
             let key = self.master_key(&meta.mode, salt.as_deref())?;
@@ -459,7 +469,7 @@ impl Vault {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err).with_context(|| {
                 format!(
-                    "读取明文密钥文件失败: {}（必须是 UTF-8）",
+                    "read the plaintext key file {} (expected UTF-8)",
                     self.legacy.display()
                 )
             }),
@@ -526,7 +536,9 @@ impl Vault {
             "keyfile"
         };
 
-        let prepared = self.prepare_backups().context("备份旧密钥失败，未开始轮换");
+        let prepared = self
+            .prepare_backups()
+            .context("could not back up the old key; rotation did not start");
         let (had_enc, had_keyfile) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
@@ -534,7 +546,7 @@ impl Vault {
                 return match cleanup {
                     Ok(()) => Err(err),
                     Err(cleanup) => Err(anyhow!(
-                        "备份旧密钥失败，且清理不完整备份也失败: {err:#}; {cleanup:#}"
+                        "could not back up the old key or clean up incomplete backups: {err:#}; {cleanup:#}"
                     )),
                 };
             }
@@ -542,9 +554,12 @@ impl Vault {
         if let Err(err) = self.write_journal("prepared", had_enc, had_keyfile) {
             let cleanup = self.clear_artifacts(false);
             return match cleanup {
-                Ok(()) => Err(err.context("写入 rekey 事务日志失败，旧密钥未被修改")),
+                Ok(()) => {
+                    Err(err
+                        .context("could not write the rekey journal; the old key was not changed"))
+                }
                 Err(cleanup) => Err(anyhow!(
-                    "写入 rekey 事务日志失败，且清理备份失败: {err:#}; {cleanup:#}"
+                    "could not write the rekey journal or clean up backups: {err:#}; {cleanup:#}"
                 )),
             };
         }
@@ -570,12 +585,12 @@ impl Vault {
 
         if let Err(err) = self.clear_artifacts(true) {
             return Err(anyhow!(
-                "主密钥已轮换（已提交），但清理事务文件失败；下次读取会继续清理: {err:#}"
+                "key rotation committed; cleanup failed and will be retried on the next read: {err:#}"
             ));
         }
         if let Err(err) = neutralize_legacy(&self.legacy) {
             return Err(anyhow!(
-                "主密钥已轮换（已提交），但清理明文 keys.env 失败: {err:#}"
+                "key rotation committed; could not clear plaintext keys.env: {err:#}"
             ));
         }
         Ok((mode.to_string(), map.len()))
@@ -594,13 +609,13 @@ impl Vault {
         };
         match self.restore_old_pair(&journal) {
             Ok(()) => match self.clear_artifacts(false) {
-                Ok(()) => Err(anyhow!("主密钥轮换失败，已回滚: {cause:#}")),
+                Ok(()) => Err(anyhow!("key rotation failed and was rolled back: {cause:#}")),
                 Err(cleanup) => Err(anyhow!(
-                    "主密钥轮换失败，已恢复旧密钥，但清理事务文件失败: {cause:#}; {cleanup:#}"
+                    "key rotation failed; the old key was restored but cleanup failed: {cause:#}; {cleanup:#}"
                 )),
             },
             Err(restore) => Err(anyhow!(
-                "主密钥轮换失败，恢复旧密钥也失败；事务文件已保留，下次读取会重试: \
+                "key rotation and rollback failed; the journal was kept for the next read: \
                  原错误 {cause:#}; 恢复错误 {restore:#}"
             )),
         }
@@ -679,7 +694,7 @@ pub struct VaultStatus {
 
 fn random_bytes(len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
-    getrandom::getrandom(&mut buf).map_err(|err| anyhow!("生成随机数失败: {err}"))?;
+    getrandom::getrandom(&mut buf).map_err(|err| anyhow!("generate random bytes: {err}"))?;
     Ok(buf)
 }
 
@@ -700,7 +715,10 @@ pub fn read_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(err) => {
             return Err(err).with_context(|| {
-                format!("读取明文密钥文件失败: {}（必须是 UTF-8）", path.display())
+                format!(
+                    "read the plaintext key file {} (expected UTF-8)",
+                    path.display()
+                )
             })
         }
     };
@@ -736,7 +754,7 @@ fn neutralize_legacy(path: &Path) -> Result<()> {
         Err(err) => {
             return Err(err).with_context(|| {
                 format!(
-                    "读取明文密钥文件失败，无法确认是否已清理: {}（必须是 UTF-8）",
+                    "could not verify cleanup of plaintext key file {} (expected UTF-8)",
                     path.display()
                 )
             })
@@ -754,8 +772,8 @@ fn neutralize_legacy(path: &Path) -> Result<()> {
     if !has_secret {
         return Ok(());
     }
-    let body = "# 密钥已迁移到 keys.enc（AES-256-GCM），此文件不再保存明文。\n\
-                # 重新导入：手动填入 VAR=值 后执行 ccms --vault --seal\n";
+    let body = "# Keys were migrated to keys.enc (AES-256-GCM).\n\
+                # To import existing plaintext entries, add VAR=value entries and run aknt key seal.\n";
     fsutil::write_atomic(path, body.as_bytes(), 0o600)
 }
 
@@ -771,7 +789,7 @@ pub fn keys_for(env: &BTreeMap<String, String>, provider: &Provider) -> Vec<Stri
         .and_then(|var| env.get(&var).cloned())
         .unwrap_or_default();
     if raw.trim().is_empty() {
-        if let Some(var) = &provider.key_env {
+        if let Some(var) = provider.key_env.as_ref().filter(|var| !var.is_empty()) {
             raw = env.get(var).cloned().unwrap_or_default();
         }
     }

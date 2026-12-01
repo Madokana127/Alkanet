@@ -37,25 +37,30 @@ impl Paths {
             None => home_dir()
                 .ok_or_else(|| {
                     anyhow!(
-                        "无法确定用户主目录：请设置 ALKANET_HOME 或 HOME/USERPROFILE；拒绝回退到当前目录"
+                        "cannot determine the home directory; set ALKANET_HOME, HOME, or USERPROFILE"
                     )
                 })?
                 .join(".config")
                 .join("alkanet"),
         };
-        let settings = match env_path("CLAUDE_SETTINGS") {
+        let settings = match env_path("CLAUDE_SETTINGS")
+            .or_else(|| env_path("CLAUDE_CONFIG_DIR").map(|dir| dir.join("settings.json"))) {
             Some(path) => path,
             None => home_dir()
                 .ok_or_else(|| {
                     anyhow!(
-                        "无法确定 Claude 设置路径：请设置 CLAUDE_SETTINGS 或 HOME/USERPROFILE；拒绝回退到当前目录"
+                        "cannot locate Claude Code settings; set CLAUDE_SETTINGS, CLAUDE_CONFIG_DIR, HOME, or USERPROFILE"
                     )
                 })?
                 .join(".claude")
                 .join("settings.json"),
         };
 
-        Ok(Self {
+        Ok(Self::new(home, settings))
+    }
+
+    pub(crate) fn new(home: PathBuf, settings: PathBuf) -> Self {
+        Self {
             config: home.join("config.toml"),
             routes: home.join("routes.json"),
             providers: home.join("providers.json"),
@@ -73,7 +78,7 @@ impl Paths {
             settings,
             settings_previous: home.join("settings.previous.json"),
             home,
-        })
+        }
     }
 
     pub fn ensure(&self) -> std::io::Result<()> {

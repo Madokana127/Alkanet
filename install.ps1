@@ -1,10 +1,10 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Alkanet 一键安装（Windows 原生 PowerShell）。
+  Install Alkanet, a universal model manager, on Windows.
 .DESCRIPTION
-  构建 Rust 守护进程 alkanetd.exe 与 Go CLI aknt.exe，安装到用户目录，
-  写入用户 PATH，并初始化 config.toml。已有配置不会被覆盖。
+  Build alkanetd.exe and aknt.exe, install them in the user directory,
+  add that directory to PATH, and initialize config.toml if it is missing.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\install.ps1
 #>
@@ -22,28 +22,28 @@ $daemonExe = Join-Path $Prefix 'alkanetd.exe'
 $configDir = Join-Path $env:USERPROFILE '.config\alkanet'
 
 function Fail([string]$message) {
-    Write-Host "✗ $message" -ForegroundColor Red
+    Write-Host "Error: $message" -ForegroundColor Red
     exit 1
 }
 function Ok([string]$message) {
-    Write-Host "✓ $message" -ForegroundColor Green
+    Write-Host $message -ForegroundColor Green
 }
 
 if ($Uninstall) {
     if (Test-Path $cliExe) { Remove-Item $cliExe -Force }
     if (Test-Path $daemonExe) { Remove-Item $daemonExe -Force }
-    Ok "已删除 $cliExe 与 $daemonExe（配置目录 $configDir 保留）"
+    Ok "Removed $cliExe and $daemonExe. Configuration is still in $configDir."
     exit 0
 }
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Fail '需要 Rust 工具链，先安装：https://rustup.rs'
+    Fail 'Rust is required. Install it from https://rustup.rs'
 }
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-    Fail '需要 Go 1.22+ 工具链，先安装：https://go.dev/dl/'
+    Fail 'Go is required. Install it from https://go.dev/dl/'
 }
 
-Write-Host '== 构建 alkanetd (Rust) + aknt (Go) =='
+Write-Host '== Build alkanetd (Rust) and aknt (Go) =='
 Push-Location $root
 try {
     if (Test-Path (Join-Path $root 'Cargo.lock')) {
@@ -51,10 +51,10 @@ try {
     } else {
         cargo build --release --bin alkanetd
     }
-    if ($LASTEXITCODE -ne 0) { Fail 'cargo build 失败' }
+    if ($LASTEXITCODE -ne 0) { Fail 'cargo build failed' }
 
     go build -trimpath -ldflags="-s -w" -o "target\release\aknt.exe" .\cmd\aknt
-    if ($LASTEXITCODE -ne 0) { Fail 'go build 失败' }
+    if ($LASTEXITCODE -ne 0) { Fail 'go build failed' }
 } finally {
     Pop-Location
 }
@@ -62,11 +62,11 @@ try {
 New-Item -ItemType Directory -Force -Path $Prefix | Out-Null
 $builtDaemon = Join-Path $root 'target\release\alkanetd.exe'
 $builtCli = Join-Path $root 'target\release\aknt.exe'
-if (-not (Test-Path $builtDaemon)) { Fail "找不到构建产物 $builtDaemon" }
-if (-not (Test-Path $builtCli)) { Fail "找不到构建产物 $builtCli" }
+if (-not (Test-Path $builtDaemon)) { Fail "Build output not found: $builtDaemon" }
+if (-not (Test-Path $builtCli)) { Fail "Build output not found: $builtCli" }
 Copy-Item $builtDaemon $daemonExe -Force
 Copy-Item $builtCli $cliExe -Force
-Ok "已安装 $cliExe 与 $daemonExe"
+Ok "Installed $cliExe and $daemonExe."
 
 if (-not $NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -74,18 +74,18 @@ if (-not $NoPath) {
     if ($userPath -notlike "*$Prefix*") {
         $newPath = $userPath.TrimEnd(';') + ';' + $Prefix
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Ok '已加入用户 PATH（新终端生效）'
+        Ok 'Added the installation directory to your PATH. Open a new terminal to use it.'
     } else {
-        Ok '用户 PATH 已包含该目录'
+        Ok 'Your PATH already includes the installation directory.'
     }
 }
 $env:Path = "$Prefix;$env:Path"
 
-Write-Host '== 初始化配置 =='
+Write-Host '== Initialize configuration =='
 & $cliExe config path | Out-Null
-if ($LASTEXITCODE -ne 0) { Fail 'aknt config path 初始化失败' }
+if ($LASTEXITCODE -ne 0) { Fail 'aknt config path failed to initialize configuration' }
 
 Write-Host ''
-Ok '安装完成'
-Write-Host '下一步: aknt key add <provider> stdin  →  aknt on  →  新开一个 claude'
-Write-Host '验证:   aknt status check'
+Ok 'Installation complete.'
+Write-Host 'Get started: aknt help'
+Write-Host 'Check your setup: aknt status --check'

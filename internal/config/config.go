@@ -67,16 +67,21 @@ func LoadPaths() (Paths, error) {
 	if home == "" {
 		hd, err := homeDir()
 		if err != nil {
-			return Paths{}, fmt.Errorf("无法确定用户主目录：请设置 ALKANET_HOME 或 HOME/USERPROFILE；拒绝回退到当前目录")
+			return Paths{}, fmt.Errorf("cannot determine the home directory; set ALKANET_HOME, HOME, or USERPROFILE")
 		}
 		home = filepath.Join(hd, ".config", "alkanet")
 	}
 
 	settings := envPath("CLAUDE_SETTINGS")
 	if settings == "" {
+		if dir := envPath("CLAUDE_CONFIG_DIR"); dir != "" {
+			settings = filepath.Join(dir, "settings.json")
+		}
+	}
+	if settings == "" {
 		hd, err := homeDir()
 		if err != nil {
-			return Paths{}, fmt.Errorf("无法确定 Claude 设置路径：请设置 CLAUDE_SETTINGS 或 HOME/USERPROFILE；拒绝回退到当前目录")
+			return Paths{}, fmt.Errorf("cannot locate Claude Code settings; set CLAUDE_SETTINGS, CLAUDE_CONFIG_DIR, HOME, or USERPROFILE")
 		}
 		settings = filepath.Join(hd, ".claude", "settings.json")
 	}
@@ -133,15 +138,17 @@ type Retry struct {
 }
 
 type Provider struct {
-	Label        string   `toml:"label" json:"label,omitempty"`
-	BaseURL      string   `toml:"base_url" json:"base_url"`
-	KeyEnv       string   `toml:"key_env" json:"key_env,omitempty"`
-	KeyEnvPool   string   `toml:"key_env_pool" json:"key_env_pool,omitempty"`
-	DefaultModel string   `toml:"default_model" json:"default_model,omitempty"`
-	Model        string   `toml:"model" json:"model,omitempty"`
-	Models       []string `toml:"models" json:"models,omitempty"`
-	Auth         string   `toml:"auth" json:"auth,omitempty"`
-	Note         string   `toml:"note" json:"note,omitempty"`
+	Label        string   `toml:"label,omitempty" json:"label,omitempty"`
+	BaseURL      string   `toml:"base_url,omitempty" json:"base_url,omitempty"`
+	Endpoint     string   `toml:"endpoint,omitempty" json:"endpoint,omitempty"`
+	Protocol     string   `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	KeyEnv       string   `toml:"key_env,omitempty" json:"key_env,omitempty"`
+	KeyEnvPool   string   `toml:"key_env_pool,omitempty" json:"key_env_pool,omitempty"`
+	DefaultModel string   `toml:"default_model,omitempty" json:"default_model,omitempty"`
+	Model        string   `toml:"model,omitempty" json:"model,omitempty"`
+	Models       []string `toml:"models,omitempty" json:"models,omitempty"`
+	Auth         string   `toml:"auth,omitempty" json:"auth,omitempty"`
+	Note         string   `toml:"note,omitempty" json:"note,omitempty"`
 }
 
 func (p Provider) EffectiveModel() string {
@@ -164,8 +171,42 @@ func (p Provider) Display(name string) string {
 	return name
 }
 
-func (p Provider) UsesXAPIKey() bool {
-	return p.Auth == "x-api-key" || p.Auth == "x_api_key"
+func (p Provider) EffectiveProtocol() string {
+	if p.Protocol == "" {
+		return "anthropic"
+	}
+	return p.Protocol
+}
+
+func (p Provider) EffectiveAuth() string {
+	switch {
+	case p.Auth == "x_api_key":
+		return "x-api-key"
+	case p.Auth != "":
+		return p.Auth
+	case p.Protocol == "gemini":
+		return "x-goog-api-key"
+	default:
+		return "bearer"
+	}
+}
+
+type Agent struct {
+	Default string           `toml:"default" json:"default"`
+	Effort  string           `toml:"effort" json:"effort"`
+	Routes  map[string]Route `toml:"routes" json:"routes"`
+}
+
+func ValidRouteName(name string) bool {
+	if len(name) == 0 || len(name) > 64 || strings.HasPrefix(name, "-") {
+		return false
+	}
+	for _, c := range name {
+		if !('a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 type AppConfig struct {
@@ -175,11 +216,12 @@ type AppConfig struct {
 	Retry     Retry               `toml:"retry" json:"retry"`
 	Routes    map[string]Route    `toml:"routes" json:"routes"`
 	Providers map[string]Provider `toml:"providers" json:"providers"`
+	Agents    map[string]Agent    `toml:"agents,omitempty" json:"agents,omitempty"`
 }
 
 func EnsureDefaults(p Paths) error {
 	if err := p.EnsureHome(); err != nil {
-		return fmt.Errorf("创建 ALKANET_HOME 失败: %w", err)
+		return fmt.Errorf("create ALKANET_HOME: %w", err)
 	}
 	_, errToml := os.Stat(p.Config)
 	_, errRoutes := os.Stat(p.Routes)
@@ -203,10 +245,10 @@ func Load(p Paths) (AppConfig, error) {
 	if data, err := os.ReadFile(p.Config); err == nil {
 		var cfg AppConfig
 		if err := toml.Unmarshal(data, &cfg); err != nil {
-			return AppConfig{}, fmt.Errorf("%s 不是合法的 TOML 配置: %w", p.Config, err)
+			return AppConfig{}, fmt.Errorf("invalid TOML configuration in %s: %w", p.Config, err)
 		}
 		applyDefaults(&cfg)
-		return cfg, nil
+		return cfg, cfg.validate()
 	} else if !os.IsNotExist(err) {
 		return AppConfig{}, err
 	}
@@ -215,28 +257,78 @@ func Load(p Paths) (AppConfig, error) {
 	var cfg AppConfig
 	rdata, err := os.ReadFile(p.Routes)
 	if err != nil {
-		return AppConfig{}, fmt.Errorf("读取配置失败: %w", err)
+		return AppConfig{}, fmt.Errorf("read configuration: %w", err)
 	}
 	if err := json.Unmarshal(rdata, &cfg); err != nil {
-		return AppConfig{}, fmt.Errorf("%s 不是合法 JSON: %w", p.Routes, err)
+		return AppConfig{}, fmt.Errorf("invalid JSON in %s: %w", p.Routes, err)
 	}
 	pdata, err := os.ReadFile(p.Providers)
 	if err != nil {
-		return AppConfig{}, fmt.Errorf("读取 %s 失败: %w", p.Providers, err)
+		return AppConfig{}, fmt.Errorf("read %s: %w", p.Providers, err)
 	}
 	if err := json.Unmarshal(pdata, &cfg.Providers); err != nil {
-		return AppConfig{}, fmt.Errorf("%s 不是合法 JSON: %w", p.Providers, err)
+		return AppConfig{}, fmt.Errorf("invalid JSON in %s: %w", p.Providers, err)
 	}
 	applyDefaults(&cfg)
-	return cfg, nil
+	return cfg, cfg.validate()
 }
 
 func SaveTOML(p Paths, cfg AppConfig) error {
+	if err := cfg.validate(); err != nil {
+		return err
+	}
 	data, err := toml.Marshal(cfg)
 	if err != nil {
 		return err
 	}
 	return WriteAtomic(p.Config, data, 0o600)
+}
+
+// Update serializes CLI read-modify-write operations across processes.
+func Update(p Paths, change func(*AppConfig) error) error {
+	if err := p.EnsureHome(); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(p.Home, "config.toml.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := lockConfig(lock); err != nil {
+		return fmt.Errorf("lock configuration: %w", err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		return err
+	}
+	if err := change(&cfg); err != nil {
+		return err
+	}
+	return SaveTOML(p, cfg)
+}
+
+func (cfg AppConfig) validate() error {
+	for name, provider := range cfg.Providers {
+		switch provider.EffectiveProtocol() {
+		case "anthropic", "openai_chat", "openai_responses", "gemini":
+		default:
+			return fmt.Errorf("invalid protocol for provider %s: %s", name, provider.Protocol)
+		}
+	}
+	for name, agent := range cfg.Agents {
+		if name == "default" || !ValidRouteName(name) {
+			return fmt.Errorf("invalid agent name: %q", name)
+		}
+		if _, ok := agent.Routes[agent.Default]; !ok {
+			return fmt.Errorf("agent %s has no route named %s for its default", name, agent.Default)
+		}
+		for route := range agent.Routes {
+			if !ValidRouteName(route) {
+				return fmt.Errorf("invalid route name for agent %s: %q", name, route)
+			}
+		}
+	}
+	return nil
 }
 
 func applyDefaults(cfg *AppConfig) {
@@ -254,6 +346,18 @@ func applyDefaults(cfg *AppConfig) {
 	}
 	if cfg.Providers == nil {
 		cfg.Providers = map[string]Provider{}
+	}
+	if cfg.Agents == nil {
+		cfg.Agents = map[string]Agent{}
+	}
+	for name, agent := range cfg.Agents {
+		if agent.Default == "" {
+			agent.Default = "sonnet"
+		}
+		if agent.Effort == "" {
+			agent.Effort = "high"
+		}
+		cfg.Agents[name] = agent
 	}
 }
 

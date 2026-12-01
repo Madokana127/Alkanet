@@ -23,7 +23,7 @@ func killPID(pid int, _ bool) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("taskkill PID %d 失败: %s", pid, strings.TrimSpace(string(out)))
+		return fmt.Errorf("taskkill failed for PID %d: %s", pid, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

@@ -40,14 +40,17 @@ func Read(path string) (map[string]any, error) {
 		if os.IsNotExist(err) {
 			return map[string]any{}, nil
 		}
-		return nil, fmt.Errorf("读取 %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	if strings.TrimSpace(string(b)) == "" {
 		return map[string]any{}, nil
 	}
 	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("%s 不是合法 JSON，请先修好它: %w", path, err)
+		return nil, fmt.Errorf("invalid JSON in %s: %w", path, err)
+	}
+	if m == nil {
+		return map[string]any{}, nil
 	}
 	return m, nil
 }
@@ -98,7 +101,7 @@ func isRouterModel(m string) bool {
 	return strings.HasPrefix(m, "alkanet-") || strings.HasPrefix(m, "ccms-") || strings.HasPrefix(m, "ccx-")
 }
 
-func looksLikeRouterState(root map[string]any) bool {
+func UsesRouter(root map[string]any) bool {
 	env, ok := root["env"].(map[string]any)
 	if !ok {
 		return false
@@ -120,15 +123,15 @@ func Enable(p config.Paths, base, effort, defaultTier, token string) error {
 	}
 	if rawEnv, exists := root["env"]; exists {
 		if _, ok := rawEnv.(map[string]any); !ok {
-			return fmt.Errorf("%s 的 env 不是 JSON 对象，拒绝覆盖", p.Settings)
+			return fmt.Errorf("env in %s must be a JSON object; settings were not changed", p.Settings)
 		}
 	}
 	if err := backup(p.Settings); err != nil {
-		return fmt.Errorf("备份 %s 失败: %w", p.Settings, err)
+		return fmt.Errorf("back up %s: %w", p.Settings, err)
 	}
 
 	_, prevErr := os.Stat(p.SettingsPrevious)
-	createdPrev := os.IsNotExist(prevErr) && !looksLikeRouterState(root)
+	createdPrev := os.IsNotExist(prevErr) && !UsesRouter(root)
 	if createdPrev {
 		prev := previousState{Env: map[string]any{}}
 		if env, ok := root["env"].(map[string]any); ok {
@@ -145,7 +148,7 @@ func Enable(p config.Paths, base, effort, defaultTier, token string) error {
 		pb, _ := json.MarshalIndent(prev, "", "  ")
 		pb = append(pb, '\n')
 		if err := config.WriteAtomic(p.SettingsPrevious, pb, 0o600); err != nil {
-			return fmt.Errorf("保存前状态失败: %w", err)
+			return fmt.Errorf("save previous settings: %w", err)
 		}
 	}
 
@@ -194,18 +197,18 @@ func Disable(p config.Paths) error {
 	}
 	if rawEnv, exists := root["env"]; exists {
 		if _, ok := rawEnv.(map[string]any); !ok {
-			return fmt.Errorf("%s 的 env 不是 JSON 对象，拒绝覆盖", p.Settings)
+			return fmt.Errorf("env in %s must be a JSON object; settings were not changed", p.Settings)
 		}
 	}
 	if err := backup(p.Settings); err != nil {
-		return fmt.Errorf("备份 %s 失败: %w", p.Settings, err)
+		return fmt.Errorf("back up %s: %w", p.Settings, err)
 	}
 
 	var prev *previousState
 	if pb, err := os.ReadFile(p.SettingsPrevious); err == nil {
 		var st previousState
 		if err := json.Unmarshal(pb, &st); err != nil {
-			return fmt.Errorf("%s 已损坏，请先修复或删除它: %w", p.SettingsPrevious, err)
+			return fmt.Errorf("invalid backup in %s; repair it before restoring settings: %w", p.SettingsPrevious, err)
 		}
 		prev = &st
 	} else if !os.IsNotExist(err) {

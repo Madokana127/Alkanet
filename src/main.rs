@@ -44,12 +44,12 @@ async fn dispatch(args: &[String], paths: Paths) -> Result<()> {
                 "alkanetd {} — Alkanet daemon & encrypted vault core",
                 env!("CARGO_PKG_VERSION")
             );
-            println!("用法: alkanetd <run|vault ...>");
+            println!("Usage: alkanetd <run|vault ...>");
             Ok(())
         }
         Some("run") | Some("--run") => router::run(paths).await,
         Some("vault") => dispatch_vault(&args[1..], &paths),
-        Some(other) => bail!("未知内部命令: {other}"),
+        Some(other) => bail!("unknown internal command: {other}"),
     }
 }
 
@@ -89,7 +89,7 @@ fn dispatch_vault(args: &[String], paths: &Paths) -> Result<()> {
             Ok(())
         }
         Some("list") => {
-            let provider = args.get(1).ok_or_else(|| anyhow!("缺少 provider"))?;
+            let provider = args.get(1).ok_or_else(|| anyhow!("provider is required"))?;
             let (_, providers) = load_effective_or_defaults(paths)?;
             let p = config::require_provider(&providers, provider)?;
             let map = vault.load()?;
@@ -108,21 +108,21 @@ fn dispatch_vault(args: &[String], paths: &Paths) -> Result<()> {
             Ok(())
         }
         Some("add") => {
-            let provider = args.get(1).ok_or_else(|| anyhow!("缺少 provider"))?;
+            let provider = args.get(1).ok_or_else(|| anyhow!("provider is required"))?;
             let (_, providers) = load_effective_or_defaults(paths)?;
             let p = config::require_provider(&providers, provider)?;
-            let pool_var = p
-                .pool_var()
-                .ok_or_else(|| anyhow!("{provider} 未配置 key_env，无法定位密钥池变量"))?;
+            let pool_var = p.pool_var().ok_or_else(|| {
+                anyhow!("configure key_env or key_env_pool for {provider} before managing keys")
+            })?;
             let single_var = p.key_env.clone();
 
             let incoming = if args.get(2).map(String::as_str) == Some("--stdin") {
                 read_stdin_keys()?
             } else {
-                let raw = args.get(2).ok_or_else(|| anyhow!("缺少 key"))?;
+                let raw = args.get(2).ok_or_else(|| anyhow!("API key is required"))?;
                 let k = raw.trim().to_string();
                 if k.is_empty() {
-                    bail!("key 不能为空");
+                    bail!("API key must not be empty");
                 }
                 vec![k]
             };
@@ -148,20 +148,27 @@ fn dispatch_vault(args: &[String], paths: &Paths) -> Result<()> {
             Ok(())
         }
         Some("rm") => {
-            let provider = args.get(1).ok_or_else(|| anyhow!("缺少 provider"))?;
-            let idx_str = args.get(2).ok_or_else(|| anyhow!("缺少序号"))?;
-            let index: usize = idx_str.parse().map_err(|_| anyhow!("序号必须是数字"))?;
+            let provider = args.get(1).ok_or_else(|| anyhow!("provider is required"))?;
+            let idx_str = args
+                .get(2)
+                .ok_or_else(|| anyhow!("key index is required"))?;
+            let index: usize = idx_str
+                .parse()
+                .map_err(|_| anyhow!("key index must be an integer"))?;
             let (_, providers) = load_effective_or_defaults(paths)?;
             let p = config::require_provider(&providers, provider)?;
-            let pool_var = p
-                .pool_var()
-                .ok_or_else(|| anyhow!("{provider} 未配置 key_env，无法定位密钥池变量"))?;
+            let pool_var = p.pool_var().ok_or_else(|| {
+                anyhow!("configure key_env or key_env_pool for {provider} before managing keys")
+            })?;
             let single_var = p.key_env.clone();
 
             let remaining = vault.update_with(|map| {
                 let mut list = keystore::keys_for(map, p);
                 if index == 0 || index > list.len() {
-                    bail!("序号超出范围（1..={}）", list.len());
+                    bail!(
+                        "key index out of range; the pool contains {} keys",
+                        list.len()
+                    );
                 }
                 list.remove(index - 1);
                 let rem = list.len();
@@ -175,12 +182,12 @@ fn dispatch_vault(args: &[String], paths: &Paths) -> Result<()> {
             Ok(())
         }
         Some("clear") => {
-            let provider = args.get(1).ok_or_else(|| anyhow!("缺少 provider"))?;
+            let provider = args.get(1).ok_or_else(|| anyhow!("provider is required"))?;
             let (_, providers) = load_effective_or_defaults(paths)?;
             let p = config::require_provider(&providers, provider)?;
-            let pool_var = p
-                .pool_var()
-                .ok_or_else(|| anyhow!("{provider} 未配置 key_env，无法定位密钥池变量"))?;
+            let pool_var = p.pool_var().ok_or_else(|| {
+                anyhow!("configure key_env or key_env_pool for {provider} before managing keys")
+            })?;
             let single_var = p.key_env.clone();
 
             vault.update_with(|map| {
@@ -190,8 +197,8 @@ fn dispatch_vault(args: &[String], paths: &Paths) -> Result<()> {
             println!("{}", serde_json::to_string(&json!({ "cleared": true }))?);
             Ok(())
         }
-        Some(other) => bail!("未知 vault 操作: {other}"),
-        None => bail!("缺少 vault 子命令"),
+        Some(other) => bail!("unknown vault operation: {other}"),
+        None => bail!("vault operation is required"),
     }
 }
 
@@ -220,7 +227,7 @@ fn read_stdin_keys() -> Result<Vec<String>> {
     let mut text = String::new();
     std::io::stdin()
         .read_to_string(&mut text)
-        .context("读取 stdin 失败")?;
+        .context("read standard input")?;
     let keys: Vec<String> = text
         .split(|c: char| c.is_whitespace() || c == ',')
         .map(str::trim)
@@ -228,7 +235,7 @@ fn read_stdin_keys() -> Result<Vec<String>> {
         .map(str::to_string)
         .collect();
     if keys.is_empty() {
-        bail!("stdin 为空：请通过管道传入至少一把 key");
+        bail!("standard input is empty; provide at least one API key");
     }
     Ok(keys)
 }

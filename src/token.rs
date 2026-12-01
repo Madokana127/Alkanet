@@ -17,7 +17,7 @@ const LOCK_NAME: &str = "router.token.lock";
 fn generate() -> Result<String> {
     let mut buf = [0u8; TOKEN_BYTES];
     getrandom::getrandom(&mut buf)
-        .map_err(|err| anyhow::anyhow!("生成 router token 失败: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("generate router token: {err}"))?;
     Ok(URL_SAFE_NO_PAD.encode(buf))
 }
 
@@ -27,7 +27,7 @@ struct TokenLock {
 
 impl TokenLock {
     fn acquire(home: &Path) -> Result<Self> {
-        fs::create_dir_all(home).with_context(|| format!("创建 {}", home.display()))?;
+        fs::create_dir_all(home).with_context(|| format!("create {}", home.display()))?;
         let path = home.join(LOCK_NAME);
         let file = OpenOptions::new()
             .create(true)
@@ -35,10 +35,10 @@ impl TokenLock {
             .read(true)
             .write(true)
             .open(&path)
-            .with_context(|| format!("打开 router token 锁失败: {}", path.display()))?;
+            .with_context(|| format!("open router token lock: {}", path.display()))?;
         crate::fsutil::set_mode(&path, 0o600)?;
         <File as FileExt>::lock_exclusive(&file)
-            .with_context(|| format!("获取 router token 锁失败: {}", path.display()))?;
+            .with_context(|| format!("acquire router token lock: {}", path.display()))?;
         Ok(Self { file })
     }
 }
@@ -51,7 +51,7 @@ impl Drop for TokenLock {
 
 pub fn load(paths: &Paths) -> Result<String> {
     let text = fs::read_to_string(&paths.router_token)
-        .with_context(|| format!("读取 router token 失败: {}", paths.router_token.display()))?;
+        .with_context(|| format!("read router token: {}", paths.router_token.display()))?;
     let token = text.trim();
     if token.len() < MIN_TOKEN_LEN
         || !token
@@ -59,7 +59,7 @@ pub fn load(paths: &Paths) -> Result<String> {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         bail!(
-            "router token 文件格式非法: {}",
+            "invalid router token file: {}",
             paths.router_token.display()
         );
     }
@@ -72,14 +72,14 @@ pub fn load(paths: &Paths) -> Result<String> {
 pub fn ensure(paths: &Paths) -> Result<String> {
     paths
         .ensure()
-        .with_context(|| format!("创建 {}", paths.home.display()))?;
+        .with_context(|| format!("create {}", paths.home.display()))?;
     let _lock = TokenLock::acquire(&paths.home)?;
 
     if paths.router_token.is_file() {
         let token = load(paths)?;
         crate::fsutil::set_mode(&paths.router_token, 0o600).with_context(|| {
             format!(
-                "收紧 router token 权限失败: {}",
+                "secure the router token file: {}",
                 paths.router_token.display()
             )
         })?;
@@ -92,13 +92,15 @@ pub fn ensure(paths: &Paths) -> Result<String> {
     load(paths)
 }
 
-/// `/v1/models` 与 proxy 共用：`x-api-key` 或 `Authorization: Bearer` 任一匹配即可。
+/// 支持 Anthropic、OpenAI 与 Gemini SDK 的鉴权头。
 pub fn authorized(headers: &HeaderMap, token: &str) -> bool {
     let expected = token.as_bytes();
-    if let Some(value) = headers.get("x-api-key") {
-        if constant_time_eq(value.as_bytes(), expected) {
-            return true;
-        }
+    if ["x-api-key", "x-goog-api-key"].iter().any(|name| {
+        headers
+            .get(*name)
+            .is_some_and(|value| constant_time_eq(value.as_bytes(), expected))
+    }) {
+        return true;
     }
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         if let Ok(text) = value.to_str() {
@@ -114,7 +116,7 @@ pub fn authorized(headers: &HeaderMap, token: &str) -> bool {
     false
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     left.len() == right.len() && bool::from(left.ct_eq(right))
 }
 

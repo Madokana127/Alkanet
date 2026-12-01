@@ -2,6 +2,7 @@ package term
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -12,9 +13,12 @@ type Style struct {
 }
 
 func Detect() Style {
-	fi, err := os.Stdout.Stat()
-	isTTY := err == nil && (fi.Mode()&os.ModeCharDevice) != 0
-	if !isTTY || os.Getenv("NO_COLOR") != "" {
+	return DetectOutput(os.Stdout)
+}
+
+func DetectOutput(out io.Writer) Style {
+	file, ok := out.(*os.File)
+	if !ok || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" || !supportsANSI(file) {
 		return Style{}
 	}
 	ct := os.Getenv("COLORTERM")
@@ -38,6 +42,8 @@ func (s Style) wrap(code, text string) string {
 func (s Style) Bold(t string) string    { return s.wrap("\x1b[1m", t) }
 func (s Style) Dim(t string) string     { return s.wrap("\x1b[2m", t) }
 func (s Style) Cyan(t string) string    { return s.wrap("\x1b[36m", t) }
+func (s Style) Blue(t string) string    { return s.wrap("\x1b[94m", t) }
+func (s Style) Orange(t string) string  { return s.wrap("\x1b[38;5;208m", t) }
 func (s Style) Green(t string) string   { return s.wrap("\x1b[32m", t) }
 func (s Style) Red(t string) string     { return s.wrap("\x1b[31m", t) }
 func (s Style) Yellow(t string) string  { return s.wrap("\x1b[33m", t) }

@@ -87,9 +87,9 @@ fn default_version() -> u32 {
 pub fn load(path: &Path) -> Result<Stats> {
     match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
-            .with_context(|| format!("{} 已损坏或不是合法统计 JSON", path.display())),
+            .with_context(|| format!("invalid usage JSON in {}", path.display())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Stats::default()),
-        Err(err) => Err(err).with_context(|| format!("读取统计文件 {}", path.display())),
+        Err(err) => Err(err).with_context(|| format!("read usage file {}", path.display())),
     }
 }
 
@@ -137,7 +137,7 @@ pub fn record(
         .add(&delta);
 
     prune(&mut stats);
-    let body = serde_json::to_vec(&stats).context("序列化统计失败")?;
+    let body = serde_json::to_vec(&stats).context("serialize usage statistics")?;
     fsutil::write_atomic(path, &body, 0o644)
 }
 

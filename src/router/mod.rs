@@ -1,4 +1,5 @@
 mod sse;
+mod wire;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -21,11 +22,12 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::config::{self, Provider, Providers, RoutesConfig, TIERS};
+use crate::config::{self, Protocol, Provider, Providers, Route, RoutesConfig, TIERS};
 use crate::fsutil;
 use crate::keystore::{self, Vault};
 use crate::paths::Paths;
 use crate::stats::{self, Usage};
+use wire::{Endpoint, Operation};
 
 const MAX_BODY: usize = 128 * 1024 * 1024;
 /// 非流式上游响应的实际字节上限；Content-Length 只用于提前拒绝。
@@ -44,7 +46,7 @@ const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 pub fn log_line(path: &Path, line: &str) {
     if let Err(err) = log_line_with_limit(path, line, LOG_MAX_BYTES) {
-        eprintln!("alkanet: 写日志 {} 失败: {err:#}", path.display());
+        eprintln!("alkanet: could not write log {}: {err:#}", path.display());
     }
 }
 
@@ -56,9 +58,7 @@ fn log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> Result<()> {
     let existing = match fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(err) => {
-            return Err(err).with_context(|| format!("读取日志大小失败: {}", path.display()))
-        }
+        Err(err) => return Err(err).with_context(|| format!("read log size: {}", path.display())),
     };
     if existing > 0 && existing.saturating_add(entry.len() as u64) > max_bytes {
         let backup = path.with_extension("log.1");
@@ -67,17 +67,18 @@ fn log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(err)
-                    .with_context(|| format!("删除旧日志备份失败: {}", backup.display()))
+                    .with_context(|| format!("remove the old log backup: {}", backup.display()))
             }
         }
-        fs::rename(path, &backup)
-            .with_context(|| format!("轮转日志失败: {} -> {}", path.display(), backup.display()))?;
+        fs::rename(path, &backup).with_context(|| {
+            format!("rotate the log: {} -> {}", path.display(), backup.display())
+        })?;
     }
 
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir)
-                .with_context(|| format!("创建日志目录失败: {}", dir.display()))?;
+                .with_context(|| format!("create the log directory: {}", dir.display()))?;
         }
     }
 
@@ -86,9 +87,9 @@ fn log_line_with_limit(path: &Path, line: &str, max_bytes: u64) -> Result<()> {
         .create(true)
         .append(true)
         .open(path)
-        .with_context(|| format!("打开日志失败: {}", path.display()))?;
+        .with_context(|| format!("open the log: {}", path.display()))?;
     file.write_all(entry.as_bytes())
-        .with_context(|| format!("写入日志失败: {}", path.display()))?;
+        .with_context(|| format!("write the log: {}", path.display()))?;
     Ok(())
 }
 
@@ -122,11 +123,11 @@ impl ConfigCache {
                         self.routes = Arc::new(routes);
                         self.providers = Arc::new(providers);
                         self.config_stamp = config_stamp;
-                        log_line(&paths.log, "配置热加载: config.toml");
+                        log_line(&paths.log, "Reloaded configuration: config.toml");
                     }
                     Err(err) => log_line(
                         &paths.log,
-                        &format!("config.toml 解析失败，继续使用旧配置: {err:#}"),
+                        &format!("could not reload config.toml; keeping the previous configuration: {err:#}"),
                     ),
                 }
             }
@@ -134,16 +135,30 @@ impl ConfigCache {
         }
 
         let routes_stamp = stamp(&paths.routes);
+        if self.config_stamp.is_some() {
+            match config::load_effective(paths) {
+                Ok((routes, providers)) => {
+                    self.routes = Arc::new(routes);
+                    self.providers = Arc::new(providers);
+                    self.config_stamp = None;
+                    self.routes_stamp = routes_stamp;
+                    self.providers_stamp = stamp(&paths.providers);
+                    log_line(&paths.log, "Reloaded configuration: routes.json + providers.json");
+                }
+                Err(err) => log_line(&paths.log, &format!("legacy configuration unavailable; keeping the previous TOML configuration: {err:#}")),
+            }
+            return (self.routes.clone(), self.providers.clone());
+        }
         if routes_stamp != self.routes_stamp {
             match config::load_routes(&paths.routes) {
                 Ok(cfg) => {
                     self.routes = Arc::new(cfg);
                     self.routes_stamp = routes_stamp;
-                    log_line(&paths.log, "配置热加载: routes.json");
+                    log_line(&paths.log, "Reloaded configuration: routes.json");
                 }
                 Err(err) => log_line(
                     &paths.log,
-                    &format!("routes.json 解析失败，继续使用旧配置: {err:#}"),
+                    &format!("could not reload routes.json; keeping the previous routes: {err:#}"),
                 ),
             }
         }
@@ -154,11 +169,13 @@ impl ConfigCache {
                 Ok(list) => {
                     self.providers = Arc::new(list);
                     self.providers_stamp = providers_stamp;
-                    log_line(&paths.log, "配置热加载: providers.json");
+                    log_line(&paths.log, "Reloaded configuration: providers.json");
                 }
                 Err(err) => log_line(
                     &paths.log,
-                    &format!("providers.json 解析失败，继续使用旧配置: {err:#}"),
+                    &format!(
+                        "could not reload providers.json; keeping the previous providers: {err:#}"
+                    ),
                 ),
             }
         }
@@ -200,7 +217,7 @@ impl KeysCache {
                 self.loaded = true;
             }
             Err(err) => {
-                log_line(log, &format!("密钥库读取失败: {err:#}"));
+                log_line(log, &format!("could not read the vault: {err:#}"));
                 self.map = Arc::new(BTreeMap::new());
                 self.loaded = false;
             }
@@ -218,6 +235,14 @@ pub struct AppState {
     cursor: Arc<Mutex<HashMap<String, usize>>>,
     stats_lock: Arc<tokio::sync::Mutex<()>>,
     router_token: Arc<String>,
+    agent_activity: Arc<Mutex<BTreeMap<String, AgentActivity>>>,
+    gemini_history: wire::gemini::History,
+}
+
+#[derive(serde::Serialize)]
+struct AgentActivity {
+    protocol: Protocol,
+    last_seen: String,
 }
 
 impl AppState {
@@ -236,6 +261,8 @@ impl AppState {
             cursor: Arc::new(Mutex::new(HashMap::new())),
             stats_lock: Arc::new(tokio::sync::Mutex::new(())),
             router_token: Arc::new(router_token),
+            agent_activity: Arc::new(Mutex::new(BTreeMap::new())),
+            gemini_history: wire::gemini::History::default(),
         }
     }
 
@@ -313,9 +340,9 @@ pub async fn run(paths: Paths) -> Result<()> {
     let listen = cfg.listen.clone();
     let addr: SocketAddr = listen
         .parse()
-        .with_context(|| format!("listen 地址非法: {listen}"))?;
+        .with_context(|| format!("invalid listen address: {listen}"))?;
     if !addr.ip().is_loopback() {
-        bail!("listen 必须是本机回环地址（当前 {listen}），不要对外暴露密钥路由器");
+        bail!("listen must use a loopback address, got {listen}");
     }
 
     let client = crate::http::upstream(
@@ -328,9 +355,12 @@ pub async fn run(paths: Paths) -> Result<()> {
     let vault = Vault::new(&paths);
     if !vault.exists() {
         match vault.migrate_legacy() {
-            Ok(Some(count)) => println!("alkanet: 已将 {count} 个明文密钥迁移进 keys.enc"),
+            Ok(Some(count)) => println!("alkanet: imported {count} plaintext keys into keys.enc"),
             Ok(None) => {}
-            Err(err) => return Err(err).context("明文密钥迁移失败，router 拒绝以明文路径启动"),
+            Err(err) => {
+                return Err(err)
+                    .context("router did not start because plaintext key migration failed")
+            }
         }
     }
 
@@ -341,7 +371,6 @@ pub async fn run(paths: Paths) -> Result<()> {
     let app = Router::new()
         .route("/alkanet/health", get(health))
         .route("/ccms/health", get(health))
-        .route("/v1/models", get(models))
         .fallback(proxy)
         .layer(DefaultBodyLimit::disable())
         .with_state(state);
@@ -349,12 +378,10 @@ pub async fn run(paths: Paths) -> Result<()> {
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(err).with_context(|| {
-                format!("无法监听 {listen}：地址已被占用（可能已有 router 在运行）")
-            });
+            bail!("cannot listen on {listen}: address already in use");
         }
         Err(err) => {
-            return Err(err).with_context(|| format!("无法监听 {listen}"));
+            return Err(err).with_context(|| format!("cannot listen on {listen}"));
         }
     };
 
@@ -402,7 +429,7 @@ async fn shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-    eprintln!("alkanetd: 收到退出信号");
+    eprintln!("alkanetd: shutdown signal received");
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -411,6 +438,10 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     for (name, provider) in providers.iter() {
         keys.insert(name.clone(), json!(state.keys_for(provider).len()));
     }
+    let activity = state
+        .agent_activity
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     Json(json!({
         "ok": true,
         "service": "alkanet",
@@ -422,29 +453,35 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "routes": routes.routes,
         "retry": routes.retry,
         "keys": keys,
+        "agent_activity": *activity,
     }))
 }
 
-async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !crate::token::authorized(&headers, &state.router_token) {
-        state.log("401 /v1/models 未授权");
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "alkanet: router token 无效或缺失",
-        );
+fn models(routes: &BTreeMap<String, Route>, protocol: Protocol) -> Response {
+    let now = Utc::now();
+    if protocol == Protocol::Gemini {
+        let models: Vec<_> = routes
+            .keys()
+            .map(|name| {
+                json!({
+                    "name":format!("models/alkanet-{name}"),"displayName":format!("Alkanet {name}"),
+                    "supportedGenerationMethods":["generateContent","countTokens"],
+                })
+            })
+            .collect();
+        return Json(json!({"models":models})).into_response();
     }
-    let (routes, _) = state.snapshot();
-    let created = Utc::now().to_rfc3339();
     let data: Vec<Value> = routes
-        .routes
         .iter()
         .map(|(tier, route)| {
             json!({
                 "id": format!("alkanet-{tier}"),
                 "type": "model",
-                "display_name": format!("ccms {tier} → {}/{}", route.provider, route.model),
-                "created_at": created,
+                "display_name": format!("alkanet {tier} → {}/{}", route.provider, route.model),
+                "created_at": now.to_rfc3339(),
+                "object": "model",
+                "created": now.timestamp(),
+                "owned_by": "alkanet",
             })
         })
         .collect();
@@ -461,6 +498,7 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .unwrap_or("")
         .to_string();
     Json(json!({
+        "object": "list",
         "data": data,
         "has_more": false,
         "first_id": first,
@@ -475,6 +513,8 @@ fn skip_request_header(name: &HeaderName) -> bool {
         "host"
             | "authorization"
             | "x-api-key"
+            | "x-goog-api-key"
+            | "api-key"
             | "proxy-authorization"
             | "cookie"
             | "content-length"
@@ -544,18 +584,12 @@ fn forwarded_response_headers(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
-fn json_error(status: StatusCode, kind: &str, message: &str) -> Response {
-    let body = json!({
-        "type": "error",
-        "error": { "type": kind, "message": message },
-    });
-    let mut response = Response::new(Body::from(body.to_string()));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
+fn json_error(protocol: Protocol, status: StatusCode, kind: &str, message: &str) -> Response {
+    (
+        status,
+        Json(wire::error_body(protocol, status, kind, message)),
+    )
+        .into_response()
 }
 
 type SseSender = tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>;
@@ -572,9 +606,9 @@ enum BodyLimitError {
 impl std::fmt::Display for BodyLimitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Declared(len) => write!(f, "Content-Length {len} 超过上限"),
-            Self::Actual(len) => write!(f, "实际读取 {len} 字节超过上限"),
-            Self::Read(err) => write!(f, "读取失败: {err}"),
+            Self::Declared(len) => write!(f, "Content-Length {len} exceeds the limit"),
+            Self::Actual(len) => write!(f, "received {len} bytes, exceeding the limit"),
+            Self::Read(err) => write!(f, "read failed: {err}"),
         }
     }
 }
@@ -607,7 +641,12 @@ where
 ///
 /// 客户端断开后 `tx.closed()` 立即完成，不必等上游再发下一个 chunk；
 /// helper 返回时 `stream`（连带 reqwest response）被 drop，上游请求随即取消。
-async fn forward_sse<S, E>(mut stream: S, tx: &SseSender, parser: &mut sse::Parser) -> bool
+async fn forward_sse<S, E>(
+    mut stream: S,
+    tx: &SseSender,
+    parser: &mut sse::Parser,
+    protocol: Option<Protocol>,
+) -> bool
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
@@ -619,7 +658,9 @@ where
             _ = tx.closed() => break,
             item = stream.next() => match item {
                 Some(Ok(chunk)) => {
-                    parser.feed(&chunk);
+                    if let Some(protocol) = protocol {
+                        parser.feed(&chunk, protocol);
+                    }
                     if tx.send(Ok(chunk)).await.is_err() {
                         break;
                     }
@@ -636,142 +677,361 @@ where
     failed
 }
 
+async fn convert_sse<S, E>(
+    mut stream: S,
+    tx: &SseSender,
+    converter: &mut wire::stream::Converter,
+) -> Result<()>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = tx.closed() => return Ok(()),
+            next = stream.next() => next,
+        };
+        let mut output = String::new();
+        let ended = match next {
+            Some(Ok(chunk)) => converter
+                .feed(&chunk, &mut output)
+                .map(|_| converter.done()),
+            Some(Err(err)) => Err(anyhow::anyhow!("could not read upstream SSE: {err}")),
+            None => Ok(true),
+        };
+        let result = ended.and_then(|ended| {
+            if ended {
+                converter.finish(&mut output)?;
+            }
+            Ok(ended)
+        });
+        if result.is_err() {
+            converter.fail(&mut output);
+        }
+        if !output.is_empty() && tx.send(Ok(Bytes::from(output))).await.is_err() {
+            return Ok(());
+        }
+        if result? {
+            return Ok(());
+        }
+    }
+}
+
 /// 档位解析：先认 `ccms-<tier>` 哨兵名，再认模型名里的档位关键字，最后落到默认档位。
-pub fn resolve_tier(model: &str, cfg: &RoutesConfig) -> String {
+fn resolve_tier(
+    model: &str,
+    routes: &BTreeMap<String, Route>,
+    default: &str,
+    legacy: bool,
+) -> String {
     let lower = model.to_ascii_lowercase();
     let bare = lower
         .strip_prefix("alkanet-")
         .or_else(|| lower.strip_prefix("ccms-"))
         .unwrap_or(&lower);
-    if cfg.routes.contains_key(bare) {
+    if routes.contains_key(bare) {
         return bare.to_string();
     }
     for tier in TIERS {
-        if lower.contains(tier) {
+        if lower.contains(tier) && (legacy || routes.contains_key(tier)) {
             return tier.to_string();
         }
     }
-    cfg.default.clone()
-}
-
-fn extract_usage(value: &Value) -> Option<Usage> {
-    let usage = value.get("usage")?;
-    Some(Usage {
-        input: usage
-            .get("input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        output: usage
-            .get("output_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        cache_read: usage
-            .get("cache_read_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        cache_create: usage
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-    })
+    default.into()
 }
 
 async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     let started = Instant::now();
     let (parts, body) = request.into_parts();
+    let (agent, path) = match parts.uri.path().strip_prefix("/agents/") {
+        Some(rest) => match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        },
+        None => ("default", parts.uri.path()),
+    };
+    let detected = Endpoint::from_path(path);
+    let is_models = parts.method == axum::http::Method::GET
+        && matches!(path, "/v1/models" | "/v1beta/models" | "/v1alpha/models");
+    let mut query: Vec<(String, String)> = Vec::new();
+    let mut gemini_query_auth = false;
+    let mut gemini_sse = false;
+    let mut query_url = reqwest::Url::parse("http://localhost/").unwrap();
+    query_url.set_query(parts.uri.query());
+    let gemini_path = detected
+        .as_ref()
+        .is_some_and(|e| e.protocol == Protocol::Gemini)
+        || (is_models
+            && (path != "/v1/models"
+                || parts.headers.contains_key("x-goog-api-key")
+                || query_url.query_pairs().any(|(name, _)| name == "key")));
+    for (name, value) in query_url.query_pairs().into_owned() {
+        match name.to_ascii_lowercase().as_str() {
+            "key" if gemini_path => {
+                gemini_query_auth |=
+                    crate::token::constant_time_eq(value.as_bytes(), state.router_token.as_bytes())
+            }
+            "key" | "api_key" | "api-key" | "access_token" => {}
+            _ => {
+                gemini_sse |= name == "alt" && value == "sse";
+                query.push((name, value));
+            }
+        }
+    }
+    let client_protocol = if is_models {
+        if gemini_path {
+            Protocol::Gemini
+        } else if parts.headers.contains_key("anthropic-version")
+            || parts.headers.contains_key("x-api-key")
+        {
+            Protocol::Anthropic
+        } else {
+            Protocol::OpenaiChat
+        }
+    } else {
+        detected.as_ref().map(|e| e.protocol).unwrap_or_default()
+    };
+    let error = |status, kind, message: &str| json_error(client_protocol, status, kind, message);
 
-    if !crate::token::authorized(&parts.headers, &state.router_token) {
+    if !gemini_query_auth && !crate::token::authorized(&parts.headers, &state.router_token) {
         // 只记录方法与路径，绝不记录凭据。
-        state.log(&format!("401 {} {} 未授权", parts.method, parts.uri.path()));
-        return json_error(
+        state.log(&format!(
+            "401 {} {} unauthorized",
+            parts.method,
+            parts.uri.path()
+        ));
+        return error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "alkanet: router token 无效或缺失",
+            "alkanet: missing or invalid router token",
         );
+    }
+
+    let (routes, providers) = state.snapshot();
+    let (route_table, default) = if agent == "default" && !parts.uri.path().starts_with("/agents/")
+    {
+        (&routes.routes, routes.default.as_str())
+    } else if let Some(profile) = routes.agents.get(agent) {
+        (&profile.routes, profile.default.as_str())
+    } else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "alkanet: this agent is not configured",
+        );
+    };
+    {
+        let mut activity = state
+            .agent_activity
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        activity.retain(|name, _| name == "default" || routes.agents.contains_key(name));
+        if detected.is_some() || is_models {
+            activity.insert(
+                agent.into(),
+                AgentActivity {
+                    protocol: client_protocol,
+                    last_seen: Utc::now().to_rfc3339(),
+                },
+            );
+        }
+    }
+    if is_models {
+        return models(route_table, client_protocol);
     }
 
     let raw_body = match to_bytes(body, MAX_BODY).await {
         Ok(bytes) => bytes,
         Err(_) => {
-            return json_error(
+            return error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
-                "alkanet: 请求体过大",
+                "alkanet: request body is too large",
             )
         }
     };
 
-    let (routes, providers) = state.snapshot();
     let mut json_body: Option<Value> = if raw_body.is_empty() {
         None
     } else {
         serde_json::from_slice(&raw_body).ok()
     };
-    let requested_model = json_body
+    let requested_model = detected
         .as_ref()
-        .and_then(|value| value.get("model"))
-        .and_then(|value| value.as_str())
+        .and_then(|e| e.gemini_model)
+        .or_else(|| json_body.as_ref().and_then(|value| value["model"].as_str()))
         .unwrap_or("")
         .to_string();
-    let tier = resolve_tier(&requested_model, &routes);
+    let tier = resolve_tier(&requested_model, route_table, default, agent == "default");
 
-    let Some(route) = routes.routes.get(&tier).cloned() else {
-        state.log(&format!("{tier} 无路由配置 → 503"));
-        return json_error(
+    let Some(route) = route_table.get(&tier).cloned() else {
+        state.log(&format!("{tier} has no route; returning 503"));
+        return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
             &format!(
-                "alkanet: 档位 {tier} 没有配置路由，编辑 {}",
-                state.paths.routes.display()
+                "alkanet: no route configured for tier {tier}; edit {}",
+                state.paths.config.display()
             ),
         );
     };
 
     let Some(provider) = providers.get(&route.provider).cloned() else {
-        state.log(&format!("{tier} provider {} 不存在 → 503", route.provider));
-        return json_error(
+        state.log(&format!(
+            "{tier}: provider {} is not configured; returning 503",
+            route.provider
+        ));
+        return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
-            &format!(
-                "alkanet: provider {} 未在 providers.json 中定义",
-                route.provider
-            ),
+            &format!("alkanet: provider {} is not configured", route.provider),
         );
     };
 
-    let keys = state.keys_for(&provider);
+    let auth = provider.auth();
+    let keys = if auth == "none" {
+        vec![String::new()]
+    } else {
+        state.keys_for(&provider)
+    };
     if keys.is_empty() {
-        state.log(&format!("{tier} {} 密钥池为空 → 401", route.provider));
-        return json_error(
+        state.log(&format!(
+            "{tier} {} has no API keys; returning 401",
+            route.provider
+        ));
+        return error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             &format!(
-                "alkanet: {} 没有可用 key，运行 ccms --key/-k {} sk-xxx",
+                "alkanet: {} has no usable API keys; run aknt key add --provider {} --stdin",
                 route.provider, route.provider
             ),
         );
     }
 
-    if let Some(object) = json_body.as_mut().and_then(|value| value.as_object_mut()) {
-        if object.contains_key("model") {
-            object.insert("model".into(), Value::String(route.model.clone()));
-        }
+    let endpoint = detected.unwrap_or(Endpoint {
+        protocol: provider.protocol,
+        operation: Operation::Other,
+        gemini_model: None,
+    });
+    let cross = endpoint.protocol != provider.protocol;
+    let custom_tools = if cross {
+        wire::CustomTools::from_request(client_protocol, json_body.as_ref().unwrap_or(&Value::Null))
+    } else {
+        wire::CustomTools::default()
+    };
+    let gemini_replay = (cross && provider.protocol == Protocol::Gemini).then(|| {
+        state
+            .gemini_history
+            .scoped(agent, &route.provider, &route.model)
+    });
+    let operation = endpoint.operation;
+    let is_count_tokens = operation == Operation::Count;
+    let count_fallback = is_count_tokens && (cross || client_protocol == Protocol::Anthropic);
+    let estimate = || {
+        Json(wire::count_body(
+            client_protocol,
+            raw_body.len().div_ceil(4).max(1) as u64,
+        ))
+        .into_response()
+    };
+    let streaming =
+        !is_count_tokens && endpoint.streams(json_body.as_ref().unwrap_or(&Value::Null));
+    let chat_usage = json_body
+        .as_ref()
+        .is_some_and(|v| v["stream_options"]["include_usage"] == true);
+    let response_model = if requested_model.is_empty() {
+        format!("alkanet-{tier}")
+    } else {
+        requested_model
+    };
+    if cross && (operation == Operation::Other || parts.method != axum::http::Method::POST) {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "invalid_request_error",
+            "alkanet: this endpoint requires an upstream using the same protocol",
+        );
     }
-    let payload: Bytes = match &json_body {
-        Some(value) => Bytes::from(serde_json::to_vec(value).unwrap_or_else(|_| raw_body.to_vec())),
-        None => raw_body.clone(),
+    if cross
+        && is_count_tokens
+        && (provider.protocol == Protocol::OpenaiChat
+            || provider.endpoint.is_some() && provider.base_url.is_empty())
+    {
+        return estimate();
+    }
+
+    let payload = if cross {
+        match wire::convert_request(
+            client_protocol,
+            provider.protocol,
+            json_body.as_ref().unwrap_or(&Value::Null),
+            &route.model,
+            operation,
+            streaming,
+        ) {
+            Ok(mut value) => {
+                if let Some(replay) = &gemini_replay {
+                    replay.apply(&mut value);
+                }
+                Bytes::from(value.to_string())
+            }
+            Err(err) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &format!("alkanet: {err}"),
+                )
+            }
+        }
+    } else if let Some(object) = json_body.as_mut().and_then(Value::as_object_mut) {
+        if endpoint.protocol != Protocol::Gemini
+            && (object.contains_key("model")
+                || matches!(operation, Operation::Generate | Operation::Count))
+        {
+            object.insert("model".into(), json!(route.model));
+            Bytes::from(serde_json::to_vec(object).unwrap())
+        } else if endpoint.protocol == Protocol::Gemini
+            && object.get("generateContentRequest").is_some()
+            && is_count_tokens
+        {
+            if let Some(generation) = object
+                .get_mut("generateContentRequest")
+                .and_then(Value::as_object_mut)
+            {
+                if generation.contains_key("model") {
+                    generation.insert(
+                        "model".into(),
+                        json!(format!(
+                            "models/{}",
+                            route.model.trim_start_matches("models/")
+                        )),
+                    );
+                }
+            }
+            Bytes::from(serde_json::to_vec(object).unwrap())
+        } else {
+            raw_body.clone()
+        }
+    } else {
+        raw_body.clone()
     };
 
-    let base = provider.base_url.trim_end_matches('/');
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .unwrap_or("/");
-    let url = format!("{base}{path_and_query}");
-    let is_count_tokens = parts.uri.path().ends_with("/count_tokens");
-
-    let headers = forwarded_request_headers(&parts.headers);
+    let url = match wire::upstream_url(&provider, &endpoint, path, &query, &route.model, streaming)
+    {
+        Ok(url) => url,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "alkanet: invalid provider URL; check the configuration",
+            )
+        }
+    };
+    let mut headers = forwarded_request_headers(&parts.headers);
+    if cross {
+        headers.retain(|(name, _)| matches!(name.as_str(), "user-agent"));
+    }
     let has_anthropic_version = headers
         .iter()
         .any(|(name, _)| name.as_str() == "anthropic-version");
@@ -790,18 +1050,21 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
 
         let mut builder = state
             .client
-            .request(parts.method.clone(), &url)
+            .request(parts.method.clone(), url.clone())
             .body(payload.clone());
         for (name, value) in &headers {
             builder = builder.header(name, value);
         }
-        if !has_anthropic_version {
+        if cross {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        if provider.protocol == Protocol::Anthropic && !has_anthropic_version {
             builder = builder.header("anthropic-version", "2023-06-01");
         }
-        builder = if provider.uses_x_api_key() {
-            builder.header("x-api-key", &keys[key_index])
-        } else {
-            builder.bearer_auth(&keys[key_index])
+        builder = match auth {
+            "x-api-key" | "x-goog-api-key" | "api-key" => builder.header(auth, &keys[key_index]),
+            "none" => builder,
+            _ => builder.bearer_auth(&keys[key_index]),
         };
 
         let timeout = Duration::from_millis(routes.retry.response_timeout_ms.max(5_000));
@@ -811,7 +1074,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
                 let retryable = routes.retry.retry_on.contains(&status);
                 if retryable && attempt < max_attempts {
                     state.log(&format!(
-                        "{tier} {}/{} HTTP {status} key#{}/{} → 重试 {}/{max_attempts}",
+                         "{tier} {}/{} HTTP {status} key#{}/{}; retry after attempt {}/{max_attempts}",
                         route.provider,
                         route.model,
                         key_index + 1,
@@ -831,11 +1094,11 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
                 break;
             }
             Ok(Err(err)) => {
-                last_error = err.to_string();
+                last_error = err.without_url().to_string();
                 if attempt < max_attempts {
                     let delay = (routes.retry.backoff_ms * u64::from(attempt)).min(5_000);
                     state.log(&format!(
-                        "{tier} {}/{} ERR {last_error} key#{}/{} → 重试 {}/{max_attempts} in {delay}ms",
+                         "{tier} {}/{} error: {last_error} key#{}/{}; retry after attempt {}/{max_attempts} in {delay}ms",
                         route.provider,
                         route.model,
                         key_index + 1,
@@ -846,11 +1109,14 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
                 }
             }
             Err(_) => {
-                last_error = format!("等待响应超时 {}s", routes.retry.response_timeout_ms / 1000);
+                last_error = format!(
+                    "response timed out after {}s",
+                    routes.retry.response_timeout_ms / 1000
+                );
                 if attempt < max_attempts {
                     let delay = (routes.retry.backoff_ms * u64::from(attempt)).min(5_000);
                     state.log(&format!(
-                        "{tier} {}/{} {last_error} → 重试 {}/{max_attempts}",
+                        "{tier} {}/{} {last_error}; retry after attempt {}/{max_attempts}",
                         route.provider, route.model, attempt
                     ));
                     tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -873,32 +1139,31 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
             )
             .await;
         state.log(&format!(
-            "{tier} {}/{} 全部重试失败: {last_error}",
+            "{tier} {}/{} all attempts failed: {last_error}",
             route.provider, route.model
         ));
-        return json_error(
+        return error(
             StatusCode::BAD_GATEWAY,
             "api_error",
-            &format!("alkanet: 连不上 {}（{last_error}）", route.provider),
+            &format!("alkanet: could not reach {} ({last_error})", route.provider),
         );
     };
 
     let status = response.status();
 
-    if is_count_tokens
+    if count_fallback
         && (status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED)
     {
-        let estimate = ((payload.len() as f64) / 4.0).ceil().max(1.0) as u64;
         state.log(&format!(
-            "{tier} {}/{} count_tokens {} → 本地估算 {estimate}",
+            "{tier} {}/{} count_tokens {}; using a local estimate",
             route.provider,
             route.model,
             status.as_u16()
         ));
-        return Json(json!({ "input_tokens": estimate })).into_response();
+        return estimate();
     }
 
-    let out_headers = forwarded_response_headers(response.headers());
+    let mut out_headers = forwarded_response_headers(response.headers());
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -906,8 +1171,35 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
         .unwrap_or("")
         .to_string();
     let is_sse = content_type.contains("text/event-stream");
+    if cross && status.is_success() && is_sse && !streaming {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            "alkanet: upstream returned SSE but the client requested JSON",
+        );
+    }
+    let native_gemini_stream =
+        !cross && endpoint.operation == Operation::StreamGenerate && status.is_success();
+    if cross {
+        out_headers.remove(header::CONTENT_ENCODING);
+        out_headers.remove(header::ETAG);
+        out_headers.remove(header::CONTENT_RANGE);
+        out_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(
+                if status.is_success()
+                    && is_sse
+                    && (client_protocol != Protocol::Gemini || gemini_sse)
+                {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            ),
+        );
+    }
 
-    if !is_sse {
+    if !(native_gemini_stream || is_sse && (!cross || status.is_success())) {
         if let Err(err) = check_declared(response.content_length(), MAX_RESPONSE_BODY) {
             let elapsed = started.elapsed().as_millis() as u64;
             state
@@ -921,12 +1213,14 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
                     elapsed,
                 )
                 .await;
-            state.log(&format!("{tier} 上游响应超限: {err}"));
-            return json_error(
+            state.log(&format!(
+                "{tier}: upstream response exceeds the limit: {err}"
+            ));
+            return error(
                 StatusCode::BAD_GATEWAY,
                 "api_error",
                 &format!(
-                    "alkanet: 上游响应超过 {} MiB 上限（{err}）",
+                    "alkanet: upstream response exceeds the {} MiB limit ({err})",
                     MAX_RESPONSE_BODY / (1024 * 1024)
                 ),
             );
@@ -953,21 +1247,21 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
                         elapsed,
                     )
                     .await;
-                state.log(&format!("{tier} 读取响应失败: {err}"));
+                state.log(&format!("{tier}: could not read the response: {err}"));
                 let (status, message) = match err {
                     BodyLimitError::Read(_) => (
                         StatusCode::BAD_GATEWAY,
-                        format!("alkanet: 读取上游响应失败（{err}）"),
+                        format!("alkanet: could not read upstream response ({err})"),
                     ),
                     _ => (
                         StatusCode::BAD_GATEWAY,
                         format!(
-                            "alkanet: 上游响应超过 {} MiB 上限（{err}）",
+                            "alkanet: upstream response exceeds the {} MiB limit ({err})",
                             MAX_RESPONSE_BODY / (1024 * 1024)
                         ),
                     ),
                 };
-                return json_error(status, "api_error", &message);
+                return error(status, "api_error", &message);
             }
             Err(_) => {
                 let elapsed = started.elapsed().as_millis() as u64;
@@ -982,17 +1276,39 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
                         elapsed,
                     )
                     .await;
-                return json_error(
+                return error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "api_error",
-                    "alkanet: 等待上游响应超时",
+                    "alkanet: timed out waiting for the upstream response",
                 );
             }
         };
 
-        let usage = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|value| extract_usage(&value));
+        let parsed = serde_json::from_slice::<Value>(&body).ok();
+        let usage = parsed
+            .as_ref()
+            .and_then(|v| wire::usage(provider.protocol, v));
+        let converted = if cross && status.is_success() {
+            let value = parsed.as_ref().unwrap_or(&Value::Null);
+            Some(if is_count_tokens {
+                wire::token_count(provider.protocol, value)
+                    .map(|count| wire::count_body(client_protocol, count))
+                    .context("upstream did not return a token count")
+            } else if streaming {
+                Err(anyhow::anyhow!("upstream did not return SSE"))
+            } else {
+                wire::convert_response(
+                    provider.protocol,
+                    client_protocol,
+                    value,
+                    &response_model,
+                    gemini_replay.as_ref(),
+                    &custom_tools,
+                )
+            })
+        } else {
+            None
+        };
         let elapsed = started.elapsed().as_millis() as u64;
         state
             .record(
@@ -1001,7 +1317,7 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
                 &route.model,
                 usage,
                 attempt.saturating_sub(1),
-                status.as_u16() >= 400,
+                !status.is_success() || converted.as_ref().is_some_and(Result::is_err),
                 elapsed,
             )
             .await;
@@ -1014,6 +1330,32 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
             keys.len()
         ));
 
+        let body = match converted {
+            Some(Ok(value)) => Bytes::from(value.to_string()),
+            Some(Err(err)) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    &format!("alkanet: {err}"),
+                )
+            }
+            None if cross => {
+                let message = parsed
+                    .as_ref()
+                    .and_then(|v| v["error"]["message"].as_str())
+                    .unwrap_or("upstream request failed");
+                let kind = match status.as_u16() {
+                    400 => "invalid_request_error",
+                    401 => "authentication_error",
+                    403 => "permission_error",
+                    404 => "not_found_error",
+                    429 => "rate_limit_error",
+                    _ => "api_error",
+                };
+                Bytes::from(wire::error_body(client_protocol, status, kind, message).to_string())
+            }
+            None => body,
+        };
         let mut result = Response::new(Body::from(body));
         *result.status_mut() = status;
         *result.headers_mut() = out_headers;
@@ -1030,16 +1372,43 @@ async fn proxy(State(state): State<AppState>, request: Request) -> Response {
     let key_label = format!("{}/{}", used_key + 1, keys.len());
     let status_code = status.as_u16();
 
+    let upstream_protocol = provider.protocol;
     tokio::spawn(async move {
-        let mut parser = sse::Parser::default();
-        let failed = forward_sse(response.bytes_stream(), &tx, &mut parser).await;
+        let (failed, usage) = if cross {
+            let mut converter = wire::stream::Converter::new(
+                upstream_protocol,
+                client_protocol,
+                &response_model,
+                gemini_sse,
+                chat_usage,
+                gemini_replay,
+                custom_tools,
+            );
+            let result = convert_sse(response.bytes_stream(), &tx, &mut converter).await;
+            if let Err(err) = &result {
+                task_state.log(&format!(
+                    "{task_tier}: could not convert upstream SSE: {err}"
+                ));
+            }
+            (result.is_err(), converter.usage())
+        } else {
+            let mut parser = sse::Parser::default();
+            let failed = forward_sse(
+                response.bytes_stream(),
+                &tx,
+                &mut parser,
+                is_sse.then_some(upstream_protocol),
+            )
+            .await;
+            (failed, parser.usage())
+        };
         let elapsed = started.elapsed().as_millis() as u64;
         task_state
             .record(
                 &task_tier,
                 &task_provider,
                 &task_model,
-                parser.usage(),
+                usage,
                 retries,
                 failed || status_code >= 400,
                 elapsed,
@@ -1070,11 +1439,12 @@ mod tests {
     #[test]
     fn tier_resolution_prefers_sentinel() {
         let cfg = config_with_default();
-        assert_eq!(resolve_tier("ccms-opus", &cfg), "opus");
-        assert_eq!(resolve_tier("claude-opus-4-1", &cfg), "opus");
-        assert_eq!(resolve_tier("ccms-haiku", &cfg), "haiku");
-        assert_eq!(resolve_tier("", &cfg), "sonnet");
-        assert_eq!(resolve_tier("unknown-model", &cfg), "sonnet");
+        let resolve = |model| resolve_tier(model, &cfg.routes, &cfg.default, true);
+        assert_eq!(resolve("ccms-opus"), "opus");
+        assert_eq!(resolve("claude-opus-4-1"), "opus");
+        assert_eq!(resolve("ccms-haiku"), "haiku");
+        assert_eq!(resolve(""), "sonnet");
+        assert_eq!(resolve("unknown-model"), "sonnet");
     }
 
     #[test]
@@ -1082,12 +1452,12 @@ mod tests {
         let value: Value = serde_json::json!({
             "usage": { "input_tokens": 5, "output_tokens": 9, "cache_read_input_tokens": 2 }
         });
-        let usage = extract_usage(&value).unwrap();
+        let usage = wire::usage(Protocol::Anthropic, &value).unwrap();
         assert_eq!(usage.input, 5);
         assert_eq!(usage.output, 9);
         assert_eq!(usage.cache_read, 2);
         assert_eq!(usage.cache_create, 0);
-        assert!(extract_usage(&serde_json::json!({})).is_none());
+        assert!(wire::usage(Protocol::Anthropic, &serde_json::json!({})).is_none());
     }
 
     #[tokio::test]
@@ -1296,7 +1666,7 @@ mod tests {
 
         let task = tokio::spawn(async move {
             let mut parser = sse::Parser::default();
-            assert!(!forward_sse(stream, &tx, &mut parser).await);
+            assert!(!forward_sse(stream, &tx, &mut parser, Some(Protocol::Anthropic)).await);
         });
 
         let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())

@@ -21,6 +21,7 @@ keystore.rekey.journal
 *.rekey.bak
 router.token
 router.token.lock
+config.toml.lock
 settings.previous.json
 /config/keys.env
 /config/keys.enc

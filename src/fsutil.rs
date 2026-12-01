@@ -6,14 +6,14 @@ use std::path::Path;
 /// 任一步失败都会清理临时文件，权限设置失败也会向上传播。
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("创建目录 {}", dir.display()))?;
+        fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))?;
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
 
     let result = (|| -> Result<()> {
-        fs::write(&tmp, bytes).with_context(|| format!("写入 {}", tmp.display()))?;
+        fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
         set_mode(&tmp, mode)?;
-        fs::rename(&tmp, path).with_context(|| format!("替换 {}", path.display()))?;
+        fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
         set_mode(path, mode)?;
         Ok(())
     })();
@@ -30,7 +30,7 @@ pub fn set_mode(path: &Path, mode: u32) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .with_context(|| format!("设置权限 {:o}: {}", mode, path.display()))?;
+            .with_context(|| format!("set permissions {:o} on {}", mode, path.display()))?;
     }
     #[cfg(not(unix))]
     {

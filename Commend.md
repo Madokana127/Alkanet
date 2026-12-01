@@ -1,59 +1,52 @@
-# Alkanet 命令参考 (`aknt`)
+# Alkanet command reference (`aknt`)
 
-## 约定
+Use `aknt <command> [options]`. Run `aknt` to open the dashboard, `aknt help` to see the full command tree, or `aknt <command> --help` to see that command's options. Scripts that used positional arguments should switch to the named options below.
 
-- 无参数运行 `aknt` 显示看板：模式、默认档位、五档路由与密钥概览。
-- 所有操作均为纯裸命令与子命令，不使用 `-` / `--` 开关参数；执行 `aknt help` 查看完整命令树。
+## Status and configuration
 
-## 模式与状态
-
-| 命令 | 说明 |
+| Command | Description |
 |---|---|
-| `aknt` | 看板；不启动进程、不修改路由 |
-| `aknt on` | 启动 `alkanetd`，写入 Claude `settings.json`，进入路由模式 |
-| `aknt off` | 移除 Alkanet 管理的 env，恢复原设置，回到官方端点 |
-| `aknt status [check] [json]` | 查看运行状态与密钥库；`check` 附带环境/权限自检，`json` 输出 JSON |
-| `aknt help` | 显示完整命令序列与缩进结构 |
+| `aknt on` / `aknt off` | Connect Claude Code to the global route or restore its previous settings |
+| `aknt status [--check] [--json]` | Show router and vault status; add environment checks and/or select JSON output |
+| `aknt use --provider <name> [--model <id>]` | Set all five global routes to one provider and model |
+| `aknt config` | Show the active routes and providers |
+| `aknt config path` | Print the configuration path, creating the default file if needed |
+| `aknt config edit` | Open `config.toml` in `$EDITOR` and validate it after saving |
+| `aknt config reset --force` | Replace `config.toml` with the built-in configuration |
 
-## 配置与路由
+## Agent integrations
 
-| 命令 | 说明 |
+| Command | Description |
 |---|---|
-| `aknt use <provider> [model]` | 将 `fable/opus/sonnet/haiku/subagent` 五档统一切换到同一 provider |
-| `aknt config` | 查看当前生效配置、路由与 provider 列表 |
-| `aknt config path` | 输出 `config.toml` 路径（缺失时自动初始化） |
-| `aknt config edit` | 用 `$EDITOR` 打开 `config.toml`，保存后校验 TOML 语法 |
-| `aknt config reset force` | 重置 `config.toml` 为内置默认 |
+| `aknt agent list [--json]` | Show available clients, independent configurations, and recent activity |
+| `aknt agent use --agent <name> --provider <name> [--model <id>]` | Create or switch an agent's independent routes |
+| `aknt agent migrate --from <source> --to <target>` | Copy routes, the default tier, and effort to a new agent. Use `default` as the source for global routes |
+| `aknt agent endpoint --agent <name>` | Show base URLs, the default model, and the local token file |
+| `aknt agent on --agent claude` | Connect Claude Code to its independent route and create it from the global routes if needed |
+| `aknt agent off --agent claude` | Restore Claude Code's previous settings |
+| `aknt agent run --agent <codex\|gemini> [-- <client-args>...]` | Launch an agent with its own routes; everything after `--` goes to that client |
 
-## 密钥池与加密库
+## Keys and vault
 
-底层加密与跨进程文件锁由 `alkanetd vault` 执行：
-
-| 命令 | 说明 |
+| Command | Description |
 |---|---|
-| `aknt key add <provider> <key\|stdin>` | 添加一把 key，或传 `stdin` 从标准输入批量导入 |
-| `aknt key ls <provider>` | 列出脱敏密钥池 |
-| `aknt key rm <provider> <n>` | 移除第 n 把 key |
-| `aknt key clear <provider>` | 清空该 provider 的密钥池 |
-| `aknt key seal` | 将明文 `keys.env` 迁移加密为 `keys.enc` |
-| `aknt key rekey` | 轮换主密钥或切换密钥库模式 |
+| `aknt key add --provider <name> --stdin` | Import one or more keys from standard input |
+| `aknt key add --provider <name> --key <value>` | Add one key from the command line |
+| `aknt key list --provider <name>` | List masked keys; `ls` is an alias |
+| `aknt key remove --provider <name> --index <n>` | Remove the key at the 1-based list index; `rm` is an alias |
+| `aknt key clear --provider <name>` | Remove all keys for a provider |
+| `aknt key seal` | Import plaintext `keys.env` entries into the encrypted vault |
+| `aknt key rekey` | Rotate the master key or change the vault mode |
 
-## 守护进程与诊断
+## Router, models, and usage
 
-| 命令 | 说明 |
+| Command | Description |
 |---|---|
-| `aknt router start` | 启动 `alkanetd` |
-| `aknt router stop` | 停止 `alkanetd` |
-| `aknt router restart` | 重启 `alkanetd` |
-| `aknt router logs [n]` | 查看最近 n 行日志（默认 40） |
-| `aknt models <provider>` | 拉取该供应商 `/v1/models` 列表 |
-| `aknt test [router\|all\|<provider>]` | 发送最小请求验证链路（默认 `router`） |
-
-## 统计、补全与版本
-
-| 命令 | 说明 |
-|---|---|
-| `aknt stats [days] [by model\|provider\|tier] [json]` | 查看用量统计（默认 7 天） |
-| `aknt stats reset` | 清空统计数据（需交互确认） |
-| `aknt completion <bash\|zsh\|fish\|powershell>` | 生成 shell 自动补全脚本 |
-| `aknt version` | 输出版本信息 |
+| `aknt router start` / `stop` / `restart` | Manage the `alkanetd` process |
+| `aknt router logs [--lines <count>]` | Show recent log entries (default: 40 lines) |
+| `aknt models --provider <name>` | List the provider's available models |
+| `aknt test [--target <router\|all\|provider>]` | Send a test request (default: `router`) |
+| `aknt stats [--days <count>] [--by <model\|provider\|tier>] [--json]` | Show usage (default: 7 days). `--by` selects a text breakdown; JSON includes the full report |
+| `aknt stats reset [--force]` | Clear statistics. `--force` skips confirmation |
+| `aknt completion --shell <bash\|zsh\|fish\|powershell>` | Generate a shell completion script |
+| `aknt --version` / `aknt version` | Show the installed version |

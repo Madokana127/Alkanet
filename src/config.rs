@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -88,6 +88,8 @@ pub struct RoutesConfig {
     pub retry: Retry,
     #[serde(default)]
     pub routes: BTreeMap<String, Route>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, Agent>,
 }
 
 impl Default for RoutesConfig {
@@ -98,17 +100,42 @@ impl Default for RoutesConfig {
             effort: default_effort(),
             retry: Retry::default(),
             routes: BTreeMap::new(),
+            agents: BTreeMap::new(),
         }
     }
 }
 
 pub type Providers = BTreeMap<String, Provider>;
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Agent {
+    #[serde(default = "default_tier")]
+    pub default: String,
+    #[serde(default = "default_effort")]
+    pub effort: String,
+    pub routes: BTreeMap<String, Route>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    Anthropic,
+    OpenaiChat,
+    OpenaiResponses,
+    Gemini,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Provider {
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub protocol: Protocol,
     #[serde(default)]
     pub key_env: Option<String>,
     #[serde(default)]
@@ -129,25 +156,35 @@ impl Provider {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn default_model(&self) -> String {
         self.default_model
-            .clone()
-            .or_else(|| self.model.clone())
-            .or_else(|| self.models.first().cloned())
+            .as_ref()
+            .filter(|model| !model.is_empty())
+            .or_else(|| self.model.as_ref().filter(|model| !model.is_empty()))
+            .or_else(|| self.models.first())
+            .cloned()
             .unwrap_or_default()
     }
 
     pub fn pool_var(&self) -> Option<String> {
-        if let Some(pool) = &self.key_env_pool {
+        if let Some(pool) = self.key_env_pool.as_ref().filter(|pool| !pool.is_empty()) {
             return Some(pool.clone());
         }
-        self.key_env.as_ref().map(|var| {
-            var.strip_suffix("_KEY")
-                .map(|stem| format!("{stem}_KEYS"))
-                .unwrap_or_else(|| format!("{var}_KEYS"))
-        })
+        self.key_env
+            .as_ref()
+            .filter(|var| !var.is_empty())
+            .map(|var| {
+                var.strip_suffix("_KEY")
+                    .map(|stem| format!("{stem}_KEYS"))
+                    .unwrap_or_else(|| format!("{var}_KEYS"))
+            })
     }
 
-    pub fn uses_x_api_key(&self) -> bool {
-        matches!(self.auth.as_deref(), Some("x-api-key") | Some("x_api_key"))
+    pub fn auth(&self) -> &str {
+        match self.auth.as_deref().filter(|auth| !auth.is_empty()) {
+            Some("x_api_key") => "x-api-key",
+            Some(auth) => auth,
+            None if self.protocol == Protocol::Gemini => "x-goog-api-key",
+            None => "bearer",
+        }
     }
 }
 
@@ -166,6 +203,8 @@ pub struct AppConfig {
     pub routes: BTreeMap<String, Route>,
     #[serde(default)]
     pub providers: Providers,
+    #[serde(default)]
+    pub agents: BTreeMap<String, Agent>,
 }
 
 impl AppConfig {
@@ -177,19 +216,50 @@ impl AppConfig {
                 effort: self.effort.clone(),
                 retry: self.retry.clone(),
                 routes: self.routes.clone(),
+                agents: self.agents.clone(),
             },
             self.providers.clone(),
         )
     }
 }
 
+fn valid_route_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+}
+
+fn validate_agents(agents: &BTreeMap<String, Agent>) -> Result<()> {
+    for (name, agent) in agents {
+        if name == "default" || !valid_route_name(name) {
+            bail!("invalid agent name: {name:?}");
+        }
+        if !agent.routes.contains_key(&agent.default) {
+            bail!(
+                "agent {name} has no route named {} for its default",
+                agent.default
+            );
+        }
+        for route in agent.routes.keys() {
+            if !valid_route_name(route) {
+                bail!("invalid route name for agent {name}: {route:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 读取生效配置：优先 `config.toml`，若不存在则兼容读取旧版 `routes.json` + `providers.json`。
 pub fn load_effective(paths: &Paths) -> Result<(RoutesConfig, Providers)> {
     if paths.config.is_file() {
         let text = fs::read_to_string(&paths.config)
-            .with_context(|| format!("读取 {}", paths.config.display()))?;
+            .with_context(|| format!("read {}", paths.config.display()))?;
         let cfg: AppConfig = toml::from_str(&text)
-            .with_context(|| format!("{} 不是合法的 TOML 配置", paths.config.display()))?;
+            .with_context(|| format!("invalid TOML configuration in {}", paths.config.display()))?;
+        validate_agents(&cfg.agents)?;
         return Ok(cfg.split());
     }
     let routes = load_routes(&paths.routes)?;
@@ -198,23 +268,24 @@ pub fn load_effective(paths: &Paths) -> Result<(RoutesConfig, Providers)> {
 }
 
 pub fn load_routes(path: &Path) -> Result<RoutesConfig> {
-    let text = fs::read_to_string(path).with_context(|| format!("读取 {}", path.display()))?;
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let cfg: RoutesConfig = serde_json::from_str(&text)
-        .with_context(|| format!("{} 不是合法的路由配置", path.display()))?;
+        .with_context(|| format!("invalid route configuration in {}", path.display()))?;
+    validate_agents(&cfg.agents)?;
     Ok(cfg)
 }
 
 pub fn load_providers(path: &Path) -> Result<Providers> {
-    let text = fs::read_to_string(path).with_context(|| format!("读取 {}", path.display()))?;
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let providers: Providers = serde_json::from_str(&text)
-        .with_context(|| format!("{} 不是合法的 provider 配置", path.display()))?;
+        .with_context(|| format!("invalid provider configuration in {}", path.display()))?;
     Ok(providers)
 }
 
 pub fn require_provider<'a>(providers: &'a Providers, name: &str) -> Result<&'a Provider> {
     providers.get(name).ok_or_else(|| {
         anyhow::anyhow!(
-            "未知 provider: {name}（可用: {}）",
+            "unknown provider: {name} (available: {})",
             providers.keys().cloned().collect::<Vec<_>>().join(", ")
         )
     })
@@ -222,7 +293,7 @@ pub fn require_provider<'a>(providers: &'a Providers, name: &str) -> Result<&'a 
 
 /// 若 `config.toml` 与旧版 JSON 都不存在，写入带注释的默认 `config.toml`。
 pub fn ensure_defaults(paths: &Paths) -> Result<()> {
-    paths.ensure().context("创建 ALKANET_HOME 失败")?;
+    paths.ensure().context("create ALKANET_HOME")?;
     if !paths.config.exists() && !paths.routes.exists() {
         fsutil::write_atomic(&paths.config, DEFAULT_CONFIG_TOML.as_bytes(), 0o600)?;
     }

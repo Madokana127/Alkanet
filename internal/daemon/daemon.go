@@ -25,7 +25,7 @@ func FindDaemonBin() (string, error) {
 		if _, err := os.Stat(env); err == nil {
 			return env, nil
 		}
-		return "", fmt.Errorf("ALKANETD_BIN 指向不存在的文件: %s", env)
+		return "", fmt.Errorf("ALKANETD_BIN points to a missing file: %s", env)
 	}
 	exe, err := os.Executable()
 	if err == nil {
@@ -38,7 +38,7 @@ func FindDaemonBin() (string, error) {
 	if p, err := exec.LookPath(DaemonBinName); err == nil {
 		return p, nil
 	}
-	return "", fmt.Errorf("找不到守护进程 %s（请将它放在 aknt 同目录或 PATH 中，或设置 ALKANETD_BIN）", DaemonBinName)
+	return "", fmt.Errorf("%s not found; put it next to aknt or on PATH, or set ALKANETD_BIN", DaemonBinName)
 }
 
 func exeExt() string {
@@ -133,12 +133,12 @@ func ReadPID(path string) (int, error) {
 		if os.IsNotExist(err) {
 			return 0, nil
 		}
-		return 0, fmt.Errorf("读取 pidfile 失败: %w", err)
+		return 0, fmt.Errorf("read PID file: %w", err)
 	}
 	s := strings.TrimSpace(string(b))
 	pid, err := strconv.Atoi(s)
 	if err != nil || pid <= 0 || pid > 2147483647 {
-		return 0, fmt.Errorf("pidfile 内容非法: %q（%s）", s, path)
+		return 0, fmt.Errorf("invalid PID %q in %s", s, path)
 	}
 	return pid, nil
 }
@@ -152,7 +152,7 @@ func Spawn(p config.Paths) error {
 	}
 	logFile, err := os.OpenFile(p.Log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
-		return fmt.Errorf("打开 %s 失败: %w", p.Log, err)
+		return fmt.Errorf("open %s: %w", p.Log, err)
 	}
 	defer logFile.Close()
 
@@ -163,7 +163,7 @@ func Spawn(p config.Paths) error {
 	setDetachedAttr(cmd)
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动 router 失败: %w", err)
+		return fmt.Errorf("start the router: %w", err)
 	}
 	_ = cmd.Process.Release()
 	return nil
@@ -182,11 +182,11 @@ func Stop(p config.Paths, listen string) (bool, error) {
 		return false, nil
 	}
 	if filePID == 0 {
-		return false, errors.New("router 健康响应存在但缺少 pidfile，拒绝发送停止信号")
+		return false, errors.New("router answered the health check but its PID file is missing; the process was not stopped")
 	}
 	hp, ok := h["pid"].(float64)
 	if !ok || int(hp) != filePID {
-		return false, fmt.Errorf("health pid=%v 与 pidfile pid=%d 不一致，拒绝发送停止信号", h["pid"], filePID)
+		return false, fmt.Errorf("health check PID %v does not match the PID file (%d); the process was not stopped", h["pid"], filePID)
 	}
 
 	if err := killPID(filePID, false); err != nil {

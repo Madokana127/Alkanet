@@ -75,11 +75,11 @@ func Load(path string) (File, error) {
 		if os.IsNotExist(err) {
 			return File{Version: 2, Daily: map[string]Day{}}, nil
 		}
-		return File{}, fmt.Errorf("读取统计文件 %s: %w", path, err)
+		return File{}, fmt.Errorf("read usage file %s: %w", path, err)
 	}
 	var f File
 	if err := json.Unmarshal(b, &f); err != nil {
-		return File{}, fmt.Errorf("%s 已损坏或不是合法统计 JSON: %w", path, err)
+		return File{}, fmt.Errorf("invalid usage JSON in %s: %w", path, err)
 	}
 	if f.Daily == nil {
 		f.Daily = map[string]Day{}
@@ -148,7 +148,7 @@ func sortRows(m map[string]Bucket) []Row {
 
 func Render(r Report, s term.Style, only string) string {
 	if r.Total.Requests == 0 {
-		return "暂无用量记录（启用路由并产生请求后自动统计）\n"
+		return "No usage recorded yet. Usage appears after requests go through the router.\n"
 	}
 	var out strings.Builder
 	show := func(dim string) bool {

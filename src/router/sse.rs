@@ -1,94 +1,84 @@
+use anyhow::{bail, Result};
 use serde_json::Value;
 
+use crate::config::Protocol;
 use crate::stats::Usage;
 
-/// 增量解析 SSE 的 usage：
-/// - `message_start.message.usage` 给输入与缓存
-/// - `message_delta.usage` 给累计输出
-///
-/// 同一个字段出现多次时取最大值（Anthropic 的 delta 是增量语义）。
 #[derive(Default)]
-pub struct Parser {
+pub(super) struct Frames {
     buf: Vec<u8>,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_create: u64,
-    seen: bool,
+    data: String,
+}
+
+impl Frames {
+    pub fn feed(
+        &mut self,
+        chunk: &[u8],
+        mut on_frame: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        const LIMIT: usize = 1 << 20;
+        for line in chunk.split_inclusive(|&byte| byte == b'\n') {
+            if self.buf.len() + self.data.len() + line.len() > LIMIT {
+                self.buf.clear();
+                self.data.clear();
+                bail!("SSE event exceeds 1 MiB");
+            }
+            self.buf.extend_from_slice(line);
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            let line = self.buf.strip_suffix(b"\n").unwrap();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() && !self.data.is_empty() {
+                self.data.pop();
+                on_frame(&std::mem::take(&mut self.data))?;
+            } else if let Some(data) = line.strip_prefix(b"data:") {
+                let data = data.strip_prefix(b" ").unwrap_or(data);
+                self.data.push_str(std::str::from_utf8(data)?);
+                self.data.push('\n');
+            }
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn merge_usage(total: &mut Option<Usage>, next: Option<Usage>) {
+    if let Some(next) = next {
+        let total = total.get_or_insert_with(Usage::default);
+        total.input = total.input.max(next.input);
+        total.output = total.output.max(next.output);
+        total.cache_read = total.cache_read.max(next.cache_read);
+        total.cache_create = total.cache_create.max(next.cache_create);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Parser {
+    frames: Frames,
+    usage: Option<Usage>,
 }
 
 impl Parser {
-    pub fn feed(&mut self, chunk: &[u8]) {
-        self.buf.extend_from_slice(chunk);
-        if self.buf.contains(&b'\r') {
-            self.buf.retain(|byte| *byte != b'\r');
+    pub fn feed(&mut self, chunk: &[u8], protocol: Protocol) {
+        let usage = &mut self.usage;
+        if self
+            .frames
+            .feed(chunk, |payload| {
+                if let Ok(event) = serde_json::from_str::<Value>(payload) {
+                    merge_usage(usage, super::wire::usage(protocol, &event));
+                }
+                Ok(())
+            })
+            .is_err()
+        {
+            self.frames = Frames::default();
         }
-        while let Some(pos) = find(&self.buf, b"\n\n") {
-            let block: Vec<u8> = self.buf.drain(..pos + 2).collect();
-            self.parse_block(&block[..pos]);
-        }
-        // 单块过大说明不是标准 SSE，丢弃避免内存无限增长。
-        if self.buf.len() > 1 << 20 {
-            self.buf.clear();
-        }
-    }
-
-    fn parse_block(&mut self, block: &[u8]) {
-        let Ok(text) = std::str::from_utf8(block) else {
-            return;
-        };
-        for line in text.lines() {
-            let Some(payload) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = payload.trim();
-            if payload.is_empty() || payload == "[DONE]" {
-                continue;
-            }
-            let Ok(event) = serde_json::from_str::<Value>(payload) else {
-                continue;
-            };
-            let usage = match event.get("type").and_then(|t| t.as_str()) {
-                Some("message_start") => event.get("message").and_then(|m| m.get("usage")),
-                Some("message_delta") => event.get("usage"),
-                _ => None,
-            };
-            if let Some(usage) = usage {
-                self.merge(usage);
-            }
-        }
-    }
-
-    fn merge(&mut self, usage: &Value) {
-        let mut took = false;
-        for (field, slot) in [
-            ("input_tokens", &mut self.input),
-            ("output_tokens", &mut self.output),
-            ("cache_read_input_tokens", &mut self.cache_read),
-            ("cache_creation_input_tokens", &mut self.cache_create),
-        ] {
-            if let Some(value) = usage.get(field).and_then(|v| v.as_u64()) {
-                *slot = (*slot).max(value);
-                took = true;
-            }
-        }
-        self.seen |= took;
     }
 
     pub fn usage(&self) -> Option<Usage> {
-        self.seen.then_some(Usage {
-            input: self.input,
-            output: self.output,
-            cache_read: self.cache_read,
-            cache_create: self.cache_create,
-        })
+        self.usage
     }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 #[cfg(test)]
@@ -107,7 +97,7 @@ mod tests {
         );
         let mut parser = Parser::default();
         for byte in stream.as_bytes() {
-            parser.feed(&[*byte]);
+            parser.feed(&[*byte], Protocol::Anthropic);
         }
         let usage = parser.usage().expect("应解析出 usage");
         assert_eq!(usage.input, 12);
@@ -118,17 +108,29 @@ mod tests {
     #[test]
     fn handles_crlf_and_ignores_garbage() {
         let mut parser = Parser::default();
-        parser.feed(b"data: not-json\r\n\r\n");
-        parser.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\r\n\r\n");
+        parser.feed(b"data: not-json\r\n\r\n", Protocol::Anthropic);
+        parser.feed(
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\r\n\r\n",
+            Protocol::Anthropic,
+        );
         assert_eq!(parser.usage().unwrap().output, 5);
     }
 
     #[test]
     fn keeps_max_value() {
         let mut parser = Parser::default();
-        parser.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n");
-        parser.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n");
-        parser.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n");
+        parser.feed(
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+            Protocol::Anthropic,
+        );
+        parser.feed(
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n",
+            Protocol::Anthropic,
+        );
+        parser.feed(
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+            Protocol::Anthropic,
+        );
         assert_eq!(parser.usage().unwrap().output, 9);
     }
 }

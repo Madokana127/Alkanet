@@ -18,11 +18,11 @@ pub fn upstream(timeout: Option<Duration>, connect: Option<Duration>) -> Result<
     builder = match proxy {
         Ok(proxy) if !proxy.trim().is_empty() => {
             let proxy = reqwest::Proxy::all(proxy.trim())
-                .with_context(|| format!("ALKANET_PROXY 不是合法代理地址: {proxy}"))?;
+                .context("ALKANET_PROXY is not a valid proxy URL")?;
             builder.proxy(proxy)
         }
         _ => builder.no_proxy(),
     };
 
-    builder.build().context("构建 HTTP 客户端失败")
+    builder.build().context("build the HTTP client")
 }

@@ -1,9 +1,9 @@
 [package]
 name = "alkanet"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Alkanet daemon — per-tier Claude Code router, encrypted key pools, usage stats"
+description = "Alkanet — a universal model manager"
 license = "MIT"
 repository = "https://github.com/Madokana127/ccms"
 

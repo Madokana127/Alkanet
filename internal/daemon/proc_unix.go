@@ -22,7 +22,7 @@ func killPID(pid int, force bool) error {
 		name = "SIGKILL"
 	}
 	if err := syscall.Kill(pid, sig); err != nil {
-		return fmt.Errorf("发送信号 %s 到 PID %d 失败: %w", name, pid, err)
+		return fmt.Errorf("send %s to PID %d: %w", name, pid, err)
 	}
 	return nil
 }
